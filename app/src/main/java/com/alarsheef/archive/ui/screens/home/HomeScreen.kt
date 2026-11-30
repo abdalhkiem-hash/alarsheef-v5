@@ -246,7 +246,7 @@ fun HomeScreen(
                     is PendingExport.All -> repository.allForExport()
                     is PendingExport.Year -> repository.byYearForExport(scopeFilter.year)
                 }
-                val result = porter.exportTo(uri, images)
+                val result = porter.exportTo(uri, images, withReadings = true)
                 snackbarHostState.showSnackbar(
                     when (result) {
                         is PorterResult.Success -> "تم تصدير ${result.count} ملف"
@@ -299,7 +299,7 @@ when (target) {
                           settingsPrefs.setBackupFolderUri(uri.toString())
                           // النسخ مفعّل وكان ينتظر مجلدًا: يُجدوَل ويُنفَّذ الآن بدل انتظار إعادة فتح التطبيق
                           if (settingsPrefs.backupEnabled.first()) {
-                              com.alarsheef.archive.work.BackupScheduler.schedule(context, settingsPrefs.backupFrequency.first())
+                              com.alarsheef.archive.work.BackupScheduler.schedule(context)
                               com.alarsheef.archive.work.BackupScheduler.runOnce(context)
                           }
                       }
@@ -407,7 +407,8 @@ when (target) {
 
                 if (cloudPaused) {
                     Text(
-                        "التسمية السحابية متوقفة مؤقتًا",
+                        "التسمية السحابية متوقفة مؤقتًا — تعود " +
+                            java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT).format(java.util.Date(cloudPauseUntil)),
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                         color = Accent,
                         style = MaterialTheme.typography.bodyMedium

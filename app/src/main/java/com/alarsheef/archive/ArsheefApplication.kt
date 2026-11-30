@@ -42,7 +42,7 @@ class ArsheefApplication : Application(), ImageLoaderFactory {
                 WorkScheduler.scheduleDailyScan(this@ArsheefApplication)
             }
             if (prefs.backupEnabled.first()) {
-                BackupScheduler.schedule(this@ArsheefApplication, prefs.backupFrequency.first())
+                BackupScheduler.schedule(this@ArsheefApplication)
             }
 
             // استئناف التحليل الذكي لأي صور لم تُحلَّل بعد (خروج آمن فوري لو لا شيء معلّق)

@@ -220,7 +220,7 @@ class ArchiveRepositoryMaintenanceTest {
     }
 
     @Test
-    fun smartRename_keepsFileOnDisk_andDropsOutOfCandidates() = runBlocking {
+    fun smartRename_keepsFileOnDisk_andStaysCandidateUntilCloudReads() = runBlocking {
         val doc = imported("doc")
         repository.markAiAnalyzed(doc.id)
 
@@ -230,7 +230,21 @@ class ArchiveRepositoryMaintenanceTest {
         assertTrue(File(renamed.storedPath).exists())
         assertFalse(File(doc.storedPath).exists())
         assertFalse("الاسم الذكي لا يقفل الاسم", renamed.nameLocked)
-        assertTrue("اسم غير تلقائي لا يُعاد ترشيحه", candidateIds().isEmpty())
+        // اسم من القراءة المحلية: يبقى مرشحًا حتى تنجح قراءة Gemini، ثم يخرج نهائيًا
+        assertEquals(setOf(doc.id), candidateIds())
+        repository.saveCloudMeta(doc.id, "", null, "m")
+        assertTrue("صُنِّف سحابيًا فلا يُعاد ترشيحه", candidateIds().isEmpty())
+    }
+
+    @Test
+    fun nameChosenByUser_isNeverCandidate_evenIfItLooksSmart() = runBlocking {
+        val doc = imported("doc")
+        repository.markAiAnalyzed(doc.id)
+
+        val renamed = repository.renameImage(doc, "فاتورة_شركة_الأمل_2024-02-29_345.00ر.س", lock = true)!!
+
+        assertTrue(renamed.nameLocked)
+        assertTrue(candidateIds().isEmpty())
     }
 
     // ---------- الوجوه ----------

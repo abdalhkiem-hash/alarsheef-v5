@@ -18,7 +18,7 @@ object ArchiveNaming {
     private val ILLEGAL = Regex("[\\\\/:*?\"<>|\\p{Cntrl}\\u061F\\u060C\\u061B]")
 
     /** محارف اتجاه وعرض صفري ينقلها OCR من النص (U+200F…): لا تُرى لكنها تفسد الاسم والبحث. */
-    private val INVISIBLE = Regex("[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]")
+    private val INVISIBLE = Regex("[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]|(?<=[\u064B-\u0652])[\u064B-\u0652]+")
     private val SPACES = Regex("\\s+")
     private val UNDERSCORES = Regex("_{2,}")
 

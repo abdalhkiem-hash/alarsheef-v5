@@ -35,6 +35,7 @@ android {
         versionCode = 5
         versionName = "5.0.0"
 
+        manifestPlaceholders["redirectScheme"] = "com.alarsheef.archive"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // مفتاح Gemini يُحقن في BuildConfig ولا يظهر في المستودع (مصدره ملفات محليّة)
@@ -52,7 +53,18 @@ android {
         getByName("androidTest").assets.srcDir("$projectDir/schemas")
     }
 
+    // كل اختبارات الجهاز تعمل على تطبيق منفصل (com.alarsheef.archive.uitest) ببيانات منفصلة:
+    // لا يصل أمر اختبار إلى أرشيف المستخدم، ولو ألغى Gradle تثبيت التطبيق بعد الاختبار.
+    testBuildType = "uitest"
+
     buildTypes {
+        create("uitest") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".uitest"
+            matchingFallbacks += "debug"
+            buildConfigField("String", "GEMINI_API_KEY", "\"\"")
+            manifestPlaceholders["redirectScheme"] = "com.alarsheef.archive.uitest"
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

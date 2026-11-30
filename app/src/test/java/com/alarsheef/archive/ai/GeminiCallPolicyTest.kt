@@ -10,7 +10,7 @@ class GeminiCallPolicyTest {
     @Test
     fun serviceDownAndNetworkStopTheBatch() {
         assertEquals(GeminiCallPolicy.UNAVAILABLE_COOLDOWN_MS, GeminiCallPolicy.cooldownMs(503, false))
-        assertEquals(GeminiCallPolicy.UNAVAILABLE_COOLDOWN_MS, GeminiCallPolicy.cooldownMs(null, true))
+        assertEquals(GeminiCallPolicy.OFFLINE_COOLDOWN_MS, GeminiCallPolicy.cooldownMs(null, true))
         assertEquals(GeminiCallPolicy.RATE_LIMIT_COOLDOWN_MS, GeminiCallPolicy.cooldownMs(429, false))
     }
 
@@ -56,8 +56,8 @@ class GeminiCallPolicyTest {
         fun f(code: Int?, body: String = "", timedOut: Boolean = false, offline: Boolean = false) =
             GeminiCallPolicy.failover(code, body, timedOut, offline, now)
 
-        // الحصة اليومية: يُتخطّى النموذج حتى موعد Google، والتالي يُجرَّب
-        assertEquals(GeminiCallPolicy.Failover((2 * 3600 + 38 * 60) * 1000L + 573L, true), f(429, dailyBody))
+        // الحصة اليومية: يُتخطّى النموذج ساعة على الأكثر ثم يُعاد فحصه، والتالي يُجرَّب
+        assertEquals(GeminiCallPolicy.Failover(GeminiCallPolicy.MAX_QUOTA_SKIP_MS, true), f(429, dailyBody))
         // حد الدقيقة، الازدحام، غير موجود، المهلة: كلها تنقل للتالي
         assertEquals(GeminiCallPolicy.Failover(GeminiCallPolicy.MINUTE_LIMIT_SKIP_MS, true), f(429, "{}"))
         assertEquals(GeminiCallPolicy.Failover(GeminiCallPolicy.BUSY_SKIP_MS, true), f(503))
@@ -74,6 +74,23 @@ class GeminiCallPolicyTest {
         assertFalse(GeminiCallPolicy.failover(null, "", timedOut = false, offline = true, nowMillis = now).tryNext)
         assertFalse(GeminiCallPolicy.failover(403, "", timedOut = false, offline = false, nowMillis = now).tryNext)
         assertFalse(GeminiCallPolicy.failover(401, "", timedOut = false, offline = false, nowMillis = now).tryNext)
+    }
+
+    @Test
+    fun onlyRealDisconnection_isOffline() {
+        assertTrue(GeminiCallPolicy.isOffline(java.net.UnknownHostException()))
+        assertTrue(GeminiCallPolicy.isOffline(java.net.ConnectException()))
+        // خادم بطيء أو قطع الاتصال: ليس انقطاع إنترنت، يُجرَّب النموذج التالي
+        assertFalse(GeminiCallPolicy.isOffline(java.net.SocketTimeoutException()))
+        assertFalse(GeminiCallPolicy.isOffline(java.net.SocketException("Connection reset")))
+        assertFalse(GeminiCallPolicy.isOffline(java.io.IOException("unexpected end of stream")))
+    }
+
+    @Test
+    fun resumeDelay_followsThePause_withinOneMinuteToOneHour() {
+        assertEquals(60_000L, GeminiCallPolicy.resumeDelayMs(0L, 1_000_000L))
+        assertEquals(305_000L, GeminiCallPolicy.resumeDelayMs(1_300_000L, 1_000_000L))
+        assertEquals(GeminiCallPolicy.MAX_QUOTA_SKIP_MS, GeminiCallPolicy.resumeDelayMs(99_000_000L, 1_000_000L))
     }
 
     @Test

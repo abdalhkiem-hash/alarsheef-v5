@@ -42,6 +42,7 @@ class SettingsPreferences(private val context: Context) {
         /** تاريخ الحصة الحالية (يُعاد ضبطها كل يوم). */
         val GEMINI_QUOTA_DATE = stringPreferencesKey("gemini_quota_date")
         /** أُعيد بناء الأسماء الذكية المحلية بعد إصلاح قارئ الحقول (24/11/2026). */
+        val AMOUNT_NAMES_FIXED = booleanPreferencesKey("amount_names_fixed_3")
         val LOCAL_NAMES_V2_DONE = booleanPreferencesKey("local_names_v4_done")
         /** عدد الاستدعاءات السحابية المستهلكة اليوم. */
         val GEMINI_QUOTA_USED = longPreferencesKey("gemini_quota_used")
@@ -109,6 +110,8 @@ class SettingsPreferences(private val context: Context) {
         context.appDataStore.edit { if (v == null) it.remove(Keys.BACKUP_FOLDER_URI) else it[Keys.BACKUP_FOLDER_URI] = v }
     }
     suspend fun setLastBackupAt(v: Long) { context.appDataStore.edit { it[Keys.LAST_BACKUP_AT] = v } }
+    val amountNamesFixed: Flow<Boolean> = context.appDataStore.data.map { it[Keys.AMOUNT_NAMES_FIXED] ?: false }
+    suspend fun setAmountNamesFixed() { context.appDataStore.edit { it[Keys.AMOUNT_NAMES_FIXED] = true } }
     val localNamesV2Done: Flow<Boolean> = context.appDataStore.data.map { it[Keys.LOCAL_NAMES_V2_DONE] ?: false }
     suspend fun setLocalNamesV2Done() { context.appDataStore.edit { it[Keys.LOCAL_NAMES_V2_DONE] = true } }
     suspend fun setExcludePersonalPhotos(v: Boolean) { context.appDataStore.edit { it[Keys.EXCLUDE_PERSONAL_PHOTOS] = v } }

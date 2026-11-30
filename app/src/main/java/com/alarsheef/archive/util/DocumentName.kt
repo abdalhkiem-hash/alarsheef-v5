@@ -29,6 +29,10 @@ object DocumentName {
         val transferNumber: String?,
         /** الجهة من دليل صريح (عنوان أو بادئة جهة)؛ false = سطر قصير فقط، فتتقدّم عليه جهة السحابة. */
         val partyStrong: Boolean = true,
+        /** كل الأرقام المكتوبة على الورقة: يُتحقق بها من مبلغ السحابة. */
+        val numbers: Set<String> = emptySet(),
+        /** كشف حركة الصندوق: مبالغ كثيرة، فلا مبلغ واحد تؤكده السحابة. */
+        val manyAmounts: Boolean = false,
     ) {
         /** جهة أو مبلغ أو رقم: يستحق اسماً ذكياً لا بادئة مؤقتة فقط. */
         fun isRich(): Boolean = party != null || amount != null || nameReference != null
@@ -49,7 +53,7 @@ object DocumentName {
         "محفظه", "المبلغ", "لمبلغ", "لعموله", "لحاله", "البيان", "ملاحظات", "الفرع", "الموظف",
         "الريال", "السعودي", "اليمني", "الدولار", "التاريخ", "الحساب", "تلفون", "هاتف",
         "المرسل", "المستفيد", "العميل", "عميلنا", "الجهه",
-        "المحترم", "المحترمون", "المحترمين", "الاخ", "الاخوه", "السيد", "الساده",
+        "التحويل", "الاجمالي", "المحترم", "المحترمون", "المحترمين", "الاخ", "الاخوه", "السيد", "الساده",
     ).map { DocumentContentGate.normalizeWords(it) }.toSet()
 
     /** أرقام الورقة بالأولوية. رقم الحوالة ومرجع المصدر آخر الاحتياط. */
@@ -105,7 +109,8 @@ object DocumentName {
         }
         val transfer = firstLabeled(lined, TRANSFER_LABELS)
         val paper = paperNumber(lined) ?: transfer ?: firstLabeled(lined, SOURCE_REF_LABELS)
-        val money = accountMoney(loose)
+        val manyAmounts = containsPhrase(words, "حركه الصندوق") || containsPhrase(words, "كشف حساب")
+        val money = if (manyAmounts) null else accountMoney(loose, lined)
         val strong = strongPartyOf(text)
         return Fields(
             type = resolveType(words, userTypes),
@@ -116,6 +121,8 @@ object DocumentName {
             currency = money?.second,
             nameReference = paper,
             transferNumber = transfer,
+            numbers = MONEY.findAll(loose).map { ArchiveNaming.cleanAmount(it.value) }.toSet(),
+            manyAmounts = manyAmounts,
         )
     }
 
@@ -148,8 +155,13 @@ object DocumentName {
         // كثيرًا (2021/2022/2024 لسندات وصلت في 2026). غير المعقول يُستبدل بيوم الأرشفة.
         val date = listOfNotNull(fields.date, ArchiveNaming.normalizeDate(gapDate?.let(::compactDate)))
             .firstOrNull { plausibleDate(it, fallbackDate) } ?: fallbackDate
-        val amount = fields.amount ?: gapAmount?.let { ArchiveNaming.cleanAmount(it) }?.ifBlank { null }
+        // مبلغ السحابة يُعتمد إن كان الرقم نفسه مكتوبًا على الورقة (فهم Gemini لأي رقم هو المبلغ، مؤكَّد بالنص)،
+        // وإلا فمبلغ الورقة، ثم مبلغ السحابة لملء الفراغ
+        val cloudAmount = gapAmount?.let { ArchiveNaming.cleanAmount(it) }?.takeIf { it.isNotBlank() && !isZero(it) }
+        val confirmed = confirmedCloudAmount(fields, gapAmount)
+        val amount = if (fields.manyAmounts) null else confirmed ?: fields.amount ?: cloudAmount
         val currency = when {
+            confirmed != null -> gapCurrency?.let { currencyToken(it) ?: it }?.ifBlank { null } ?: fields.currency
             fields.amount != null -> fields.currency
             // عملة السحابة بالصيغة نفسها لعملة الورقة («ريال يمني» ← ر.ي)
             amount != null -> gapCurrency?.let { currencyToken(it) ?: it } ?: fields.currency
@@ -174,6 +186,8 @@ object DocumentName {
             if (name.isNotBlank()) return name
         }
         return when {
+            // كشف الصندوق يذكر فواتير وحوالات في سطوره: عنوانه يسبقها
+            containsPhrase(words, "حركه الصندوق") -> "حركة-صندوق"
             containsPhrase(words, "اشعار دائن") -> "إشعار-دائن"
             containsPhrase(words, "اشعار مدين") -> "إشعار-مدين"
             containsPhrase(words, "فاتوره") -> "فاتورة"
@@ -210,7 +224,7 @@ object DocumentName {
             val n = DocumentContentGate.normalizeLoose(label)
             val regex = Regex("(?<![\\p{L}\\p{N}])" + Regex.escape(n) + "(?![\\p{L}\\p{N}])")
             for (match in regex.findAll(loose)) {
-                valueAfter(loose, match.range.last + 1)?.let { return it }
+                valueNear(loose, match.range)?.let { return it }
             }
         }
         return null
@@ -223,59 +237,111 @@ object DocumentName {
     /** رقم جوال يمني (77/73/71/70/78 + 7 أرقام): يظهر قرب العناوين في الإشعارات وليس رقم الورقة. */
     private val MOBILE = Regex("7[01378][0-9]{7}")
 
-    private fun valueAfter(loose: String, start: Int): String? {
-        val rest = loose.substring(start)
-        val lines = rest.split('\n')
-        // بقية سطر العنوان + أول سطر غير فارغ بعده
-        val window = buildList {
-            add(lines.first())
-            lines.drop(1).firstOrNull { it.isNotBlank() }?.let { add(it) }
+    private fun numberIn(segment: String, last: Boolean = false): String? {
+        val clean = DATE_OR_TIME.replace(segment, " ")
+        val values = VALUE_TOKEN.findAll(clean).map { it.groupValues[1].trim('-', '|') }
+            .filter { value -> !MOBILE.matches(value) && value.any { it.isDigit() } }
+        return if (last) values.lastOrNull() else values.firstOrNull()
+    }
+
+    /**
+     * الرقم في سطر عنوانه (بعده، ثم قبله: «K1Pu7mSk رقم الحوالة / كود العملية» في إشعارات جوالي)،
+     * ثم في السطر التالي، ثم في السابق إن كان رمزًا واحدًا فقط.
+     */
+    private fun valueNear(lined: String, label: IntRange): String? {
+        val lineStart = lined.lastIndexOf('\n', label.first) + 1
+        val lineEnd = lined.indexOf('\n', label.last).let { if (it < 0) lined.length else it }
+        numberIn(lined.substring(label.last + 1, lineEnd))?.let { return it }
+        numberIn(lined.substring(lineStart, label.first), last = true)?.let { return it }
+        val next = lined.substring(lineEnd).split('\n').firstOrNull { it.isNotBlank() }
+        next?.let { numberIn(it) }?.let { return it }
+        val previous = lined.substring(0, lineStart).split('\n').lastOrNull { it.isNotBlank() }?.trim() ?: return null
+        return if (previous.contains(' ')) null else numberIn(previous)
+    }
+
+    /** شركات الصرافة تطبع مبلغ الحساب بين علامتين: «#329,500#». */
+    private val HASHED by lazy { Regex("#\\s*" + MONEY.pattern + "\\s*#") }
+
+    private fun accountMoney(loose: String, lined: String): Pair<String, String?>? {
+        HASHED.find(loose)?.let { m ->
+            val amount = ArchiveNaming.cleanAmount(m.groupValues[1])
+            if (!isZero(amount)) return amount to currencyIn(loose.substring(maxOf(0, m.range.first - 14), m.range.first), loose)
         }
-        for (line in window) {
-            val clean = DATE_OR_TIME.replace(line, " ")
-            for (token in VALUE_TOKEN.findAll(clean)) {
-                val value = token.groupValues[1].trim('-', '|')
-                if (MOBILE.matches(value)) continue
-                if (value.any { it.isDigit() }) return value
+        labeledMoney(lined, ACCOUNT_LABELS)?.let { return it }
+        currencyAdjacent(loose)?.let { return it }
+        return labeledMoney(lined, TOTAL_LABELS)
+    }
+
+    private fun startsWithCommission(text: String): Boolean {
+        val words = DocumentContentGate.normalizeWords(text.trimStart().take(24))
+        return COMMISSION_LABELS.any { words.startsWith(DocumentContentGate.normalizeWords(it)) }
+    }
+
+    /** سطر ليس فيه إلا مبلغ (وعملة اختيارية). */
+    private val MONEY_LINE by lazy {
+        Regex("^[-+]?\\s*" + MONEY.pattern + "\\s*(?:" + CURRENCY_WORDS + ")?$", RegexOption.IGNORE_CASE)
+    }
+
+    /**
+     * مبلغ بعنوانه، سطرًا سطرًا: بعد العنوان في سطره، ثم قبله («-726.00 YER المبلغ»)، ثم سطر مبلغ
+     * مستقل تحته (ولو فصل بينهما عنوان بلا أرقام)، ثم فوقه. سطر العمولة والصفر والساعة والتاريخ لا تُقبل.
+     */
+    private fun labeledMoney(lined: String, labels: List<String>): Pair<String, String?>? {
+        val lines = lined.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        for (label in labels) {
+            val regex = Regex(
+                "(?<![\\p{L}\\p{N}])" + Regex.escape(DocumentContentGate.normalizeLoose(label)) + "(?![\\p{L}\\p{N}])"
+            )
+            for ((i, line) in lines.withIndex()) {
+                val at = regex.find(line) ?: continue
+                moneyAt(lines, i, line, at.range)?.let { return it }
             }
         }
         return null
     }
 
-    private fun accountMoney(loose: String): Pair<String, String?>? {
-        labeledMoney(loose, ACCOUNT_LABELS)?.let { return it }
-        currencyAdjacent(loose)?.let { return it }
-        return labeledMoney(loose, TOTAL_LABELS)
-    }
-
-    private fun labeledMoney(loose: String, labels: List<String>): Pair<String, String?>? {
-        for (label in labels) {
-            val n = DocumentContentGate.normalizeLoose(label)
-            // بين العنوان ورقمه قد يقع عنوان آخر بلا أرقام («مبلغ الحساب ⏎ عملة الحساب ⏎ 61,764»)
-            val regex = Regex(
-                "(?<![\\p{L}\\p{N}])" + Regex.escape(n) + "(?![\\p{L}\\p{N}])[^\\d]{0,30}?-?" + MONEY.pattern +
-                    "(?![/\\-]\\d)"
-            )
-            val match = regex.find(loose) ?: continue
-            val raw = match.groupValues[1]
+    private fun moneyAt(lines: List<String>, i: Int, line: String, label: IntRange): Pair<String, String?>? {
+        val whole = lines.joinToString(" ")
+        fun result(raw: String, near: String): Pair<String, String?>? {
             val amount = ArchiveNaming.cleanAmount(raw)
-            if (amount.isBlank()) continue
-            val end = match.range.last
-            val window = loose.substring(end, minOf(loose.length, end + 24))
-            return amount to currencyIn(window, loose)
+            return if (amount.isBlank() || isZero(amount)) null else amount to currencyIn(near, whole)
         }
-        return null
+        val after = DATE_OR_TIME.replace(line.substring(label.last + 1), " ")
+        MONEY.find(after)?.takeIf { it.range.first <= 30 }?.let { m ->
+            val commission = startsWithCommission(after.substring(0, m.range.first)) ||
+                startsWithCommission(after.substring(m.range.last + 1))
+            if (!commission) result(m.value, after.substring(m.range.last + 1).take(24))?.let { return it }
+        }
+        val before = DATE_OR_TIME.replace(line.substring(0, label.first), " ")
+        MONEY.findAll(before).lastOrNull()?.let { m ->
+            result(m.value, before.substring(m.range.last + 1))?.let { return it }
+        }
+        // رأس جدول بأعمدة متتالية («مبلغ الحساب ⏎ عملة الحساب ⏎ العمولة ⏎ الإجمالي ⏎ 1,986,000»)
+        for (j in i + 1..minOf(i + 4, lines.lastIndex)) {
+            val next = lines[j]
+            val money = MONEY_LINE.find(next)
+            if (money != null) {
+                val following = lines.getOrNull(j + 1).orEmpty()
+                if (startsWithCommission(following)) break
+                result(money.groupValues[1], "$next " + following.take(24))?.let { return it }
+                break
+            }
+            if (next.any { it.isDigit() }) break
+        }
+        val previous = lines.getOrNull(i - 1) ?: return null
+        val money = MONEY_LINE.find(previous) ?: return null
+        return result(money.groupValues[1], previous)
     }
 
-    private const val CURRENCY_WORDS = "ريال\\s+سعودي|ريال\\s+يمني|دولار|ريال|سعودي|يمني|ر\\.?\\s*س|ر\\.?\\s*ي"
+    private const val CURRENCY_WORDS = "yer|sar|usd|ريال\\s+سعودي|ريال\\s+يمني|دولار|ريال|سعودي|يمني|ر\\.?\\s*س|ر\\.?\\s*ي"
 
     /**
      * مبلغ بجانب عملة، ويتخطى سطر العمولة ورقم الورقة. الرقم قبل العملة أولًا («61,764 سعودي»)،
      * ثم العملة قبل الرقم («ريال ⏎ ١٥,٠٠٠» في رأس السند).
      */
     private fun currencyAdjacent(loose: String): Pair<String, String?>? {
-        val numberFirst = Regex("-?" + MONEY.pattern + "\\s*(" + CURRENCY_WORDS + ")(?![\\p{L}])")
-        val currencyFirst = Regex("(?<![\\p{L}])(" + CURRENCY_WORDS + ")\\s*-?" + MONEY.pattern + "(?![/\\-]\\d)")
+        val numberFirst = Regex("-?" + MONEY.pattern + "\\s*(" + CURRENCY_WORDS + ")(?![\\p{L}])", RegexOption.IGNORE_CASE)
+        val currencyFirst = Regex("(?<![\\p{L}])(" + CURRENCY_WORDS + ")\\s*-?" + MONEY.pattern + "(?![/\\-]\\d)", RegexOption.IGNORE_CASE)
         for ((regex, moneyGroup, currencyGroup) in listOf(
             Triple(numberFirst, 1, 2),
             Triple(currencyFirst, 2, 1),
@@ -294,7 +360,9 @@ object DocumentName {
                 val raw = match.groupValues[moneyGroup]
                 if (!raw.contains(',') && (MOBILE.matches(raw) || (raw.startsWith("0") && raw.length >= 6))) continue
                 val amount = ArchiveNaming.cleanAmount(raw)
-                if (amount.isBlank()) continue
+                if (amount.isBlank() || isZero(amount)) continue
+                // «-360.00 YER العمولة»: العنوان بعد القيمة
+                if (startsWithCommission(loose.substring(match.range.last + 1))) continue
                 return amount to currencyToken(match.groupValues[currencyGroup])
             }
         }
@@ -304,7 +372,13 @@ object DocumentName {
     private val REFERENCE_BEFORE = Regex("(?<![\\p{L}])(?:ال)?رقم[^\\p{L}\\d]*$")
 
     private fun currencyIn(near: String, whole: String): String? {
-        currencyToken(near)?.let { return it }
+        val token = currencyToken(near)
+        if (token != null && token != "ريال") return token
+        // «ريال» مجردة قرب الرقم: نوعها من الورقة إن لم تذكر إلا نوعًا واحدًا
+        val n = DocumentContentGate.normalizeLoose(whole)
+        val saudi = n.contains("ريال سعودي")
+        val yemeni = n.contains("ريال يمني")
+        if (token == "ريال") return if (yemeni && !saudi) "ر.ي" else if (saudi && !yemeni) "ر.س" else token
         return currencyToken(whole)
     }
 
@@ -345,6 +419,36 @@ object DocumentName {
             words
         }
         return picked.take(5).joinToString(" ").ifBlank { null }
+    }
+
+    /**
+     * مبلغ السحابة إن كان مكتوبًا على الورقة، إلا:
+     * - كشفًا متعدد المبالغ.
+     * - إجماليًا يشمل العمولة: الفرق بينه وبين مبلغ الورقة رسم مكتوب عليها (200,000 = 199,500 + 500)،
+     *   فمبلغ الحساب هو الذي يدخل الاسم.
+     */
+    private fun confirmedCloudAmount(fields: Fields, gapAmount: String?): String? {
+        val cloud = gapAmount?.let { ArchiveNaming.cleanAmount(it) }?.takeIf { it.isNotBlank() && !isZero(it) } ?: return null
+        if (fields.manyAmounts || cloud !in fields.numbers) return null
+        val paper = fields.amount?.toBigDecimalOrNull() ?: return cloud
+        val fee = (cloud.toBigDecimalOrNull() ?: return cloud) - paper
+        val feeWritten = fee.signum() > 0 && fee < paper &&
+            ArchiveNaming.cleanAmount(fee.toPlainString()) in fields.numbers
+        return if (feeWritten) null else cloud
+    }
+
+    private fun isZero(amount: String): Boolean = amount.none { it in '1'..'9' }
+
+    /** مبلغ السحابة مكتوب على الورقة لكنه غائب عن الاسم: الاسم بُني بمبلغ خاطئ (عمولة أو ساعة). */
+    fun nameMissesAmount(fileName: String, text: String, cloudAmount: String?): Boolean {
+        val fields = read(text)
+        if (fields.manyAmounts) {
+            return Regex("_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9.]+(?:ر\\.|ريال|دولار|[$])").containsMatchIn(fileName)
+        }
+        val amount = confirmedCloudAmount(fields, cloudAmount) ?: fields.amount ?: return false
+        // المبلغ يلي التاريخ مباشرة؛ رقم الورقة في آخر الاسم قد يطابقه مصادفة
+        return !Regex("_[0-9]{4}-[0-9]{2}-[0-9]{2}_" + Regex.escape(amount) + "(?![0-9.]*[0-9])")
+            .containsMatchIn(fileName.substringBeforeLast('.'))
     }
 
     /** أقصى عمر لورقة تُؤرشف متأخرة؛ ما هو أقدم يُعدّ سنة مقروءة خطأ. */

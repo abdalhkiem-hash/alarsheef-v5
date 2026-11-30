@@ -261,7 +261,8 @@ fun FilesScreen(
     }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        // فوق شريط التحديد: كانت الرسالة تغطي أزرار مشاركة/نقل/حذف فلا تستجيب حتى تختفي
+        snackbarHost = { SnackbarHost(snackbarHostState, Modifier.padding(bottom = if (hasSelection) 110.dp else 0.dp)) },
         topBar = {
             if (hasSelection) {
                 GlassTopBar(

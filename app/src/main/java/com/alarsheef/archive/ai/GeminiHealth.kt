@@ -8,7 +8,10 @@ object GeminiHealth {
 
     enum class Status { OK, KEY_MISSING, KEY_REJECTED, MODEL_NOT_FOUND, RATE_LIMITED, UNAVAILABLE, NETWORK, OTHER }
 
-    class ModelResult(val model: String, val status: Status, val httpCode: Int?, val millis: Long)
+    /** [until] موعد عودة النموذج إن كان التطبيق يتخطاه الآن. */
+    class ModelResult(
+        val model: String, val status: Status, val httpCode: Int?, val millis: Long, val until: Long? = null,
+    )
 
     class Report(val keyConfigured: Boolean, val results: List<ModelResult>)
 
@@ -28,11 +31,11 @@ object GeminiHealth {
 
     /** رسالة عربية قصيرة لكل حالة. */
     fun message(status: Status): String = when (status) {
-        Status.OK -> "يعمل ✓"
+        Status.OK -> "متاح ✓"
         Status.KEY_MISSING -> "المفتاح غير مضبوط في local.properties"
         Status.KEY_REJECTED -> "المفتاح مرفوض أو غير صالح"
         Status.MODEL_NOT_FOUND -> "النموذج غير متاح لهذا المفتاح"
-        Status.RATE_LIMITED -> "نفدت الحصة المجانية (20 طلبًا يوميًا لكل نموذج) — تتجدد قرابة 11 صباحًا بتوقيتك، أو فعّل الفوترة"
+        Status.RATE_LIMITED -> "بلغ حدّه المجاني — يعمل التطبيق على النماذج الأخرى"
         Status.UNAVAILABLE -> "خدمة Google مشغولة، أعد المحاولة لاحقًا"
         Status.NETWORK -> "لا اتصال بالإنترنت"
         Status.OTHER -> "رد غير متوقع"
@@ -43,15 +46,22 @@ object GeminiHealth {
         if (!GeminiRepository.isConfigured()) return Report(false, emptyList())
         suspend fun run(model: String): ModelResult {
             val ping = GeminiRepository.ping(model)
-            return ModelResult(model, classify(ping.httpCode, ping.networkFailed), ping.httpCode, ping.millis)
+            val status = classify(ping.httpCode, ping.networkFailed)
+            // المفتاح والشبكة سليمان لكن التطبيق يتخطى النموذج الآن: السبب الحقيقي وموعد العودة
+            val skip = GeminiRepository.skipInfo(model)
+            if (status == Status.OK && skip != null) {
+                val why = if (skip.second.contains("429")) Status.RATE_LIMITED else Status.UNAVAILABLE
+                return ModelResult(model, why, null, ping.millis, skip.first)
+            }
+            return ModelResult(model, status, ping.httpCode, ping.millis)
         }
-        // يمشي على السلسلة حتى أول نموذج يعمل — هو الذي سيُستخدم فعلًا. المفتاح المرفوض أو
-        // انقطاع الشبكة يوقف الفحص لأن بقية النماذج ستفشل للسبب نفسه.
+        // حالة كل نموذج في السلسلة. المفتاح المرفوض أو انقطاع الشبكة يوقف الفحص
+        // لأن بقية النماذج ستفشل للسبب نفسه.
         val results = ArrayList<ModelResult>()
         for (model in GeminiRepository.MODEL_CHAIN) {
             val result = run(model)
             results += result
-            if (result.status == Status.OK || result.status == Status.KEY_REJECTED || result.status == Status.NETWORK) break
+            if (result.status == Status.KEY_REJECTED || result.status == Status.NETWORK) break
         }
         return Report(true, results)
     }

@@ -361,7 +361,7 @@ fun BackupPanelContent(
             scope.launch {
                 prefs.setBackupEnabled(on)
                 if (on) {
-                    BackupScheduler.schedule(context, frequency)
+                    BackupScheduler.schedule(context)
                     BackupScheduler.runOnce(context)
                 } else {
                     BackupScheduler.cancel(context)
@@ -373,13 +373,17 @@ fun BackupPanelContent(
             SubHead("التكرار")
             Row(Modifier.fillMaxWidth()) {
                 SegChip("يومي", frequency == "daily", Modifier.weight(1f)) {
-                    scope.launch { prefs.setBackupFrequency("daily") }
-                    BackupScheduler.schedule(context, "daily")
+                    scope.launch {
+                        prefs.setBackupFrequency("daily")
+                        BackupScheduler.schedule(context)
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 SegChip("أسبوعي", frequency == "weekly", Modifier.weight(1f)) {
-                    scope.launch { prefs.setBackupFrequency("weekly") }
-                    BackupScheduler.schedule(context, "weekly")
+                    scope.launch {
+                        prefs.setBackupFrequency("weekly")
+                        BackupScheduler.schedule(context)
+                    }
                 }
             }
         }
@@ -393,6 +397,14 @@ fun BackupPanelContent(
             if (lastBackupAt > 0L) "آخر نسخة احتياطية: ${com.alarsheef.archive.util.FileUtils.formatDate(lastBackupAt)}"
             else "لم تُنفَّذ أي نسخة احتياطية بعد."
         )
+        if (enabled) {
+            val now = System.currentTimeMillis()
+            val due = BackupScheduler.dueAt(lastBackupAt, now, frequency == "weekly")
+            NoteSmall(
+                if (due > now) "النسخة القادمة: ${com.alarsheef.archive.util.FileUtils.formatDate(due)} الساعة 11:30 ليلًا"
+                else "النسخة مستحقة الآن، وستُنفَّذ عند أول فرصة."
+            )
+        }
     }
 }
 

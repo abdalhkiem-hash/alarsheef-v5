@@ -12,12 +12,15 @@ object GeminiCallPolicy {
     /** بعد 503 أو انقطاع الشبكة: النموذج مشغول، لا فائدة من إعادة الضرب فورًا. */
     const val UNAVAILABLE_COOLDOWN_MS = 15 * 60 * 1000L
 
+    /** انقطاع فعلي للإنترنت: يُعاد الفحص سريعًا، فالشبكة تعود عادةً خلال ثوانٍ. */
+    const val OFFLINE_COOLDOWN_MS = 60 * 1000L
+
     /**
      * مدة إيقاف النداءات التالية. 0 = هذا الرد لا يوقف الدفعة
      * (مثل 400 أو رد 200 فارغ).
      */
     fun cooldownMs(httpCode: Int?, networkFailed: Boolean): Long = when {
-        networkFailed -> UNAVAILABLE_COOLDOWN_MS
+        networkFailed -> OFFLINE_COOLDOWN_MS
         httpCode == 429 -> RATE_LIMIT_COOLDOWN_MS
         httpCode == 500 || httpCode == 502 || httpCode == 503 || httpCode == 504 -> UNAVAILABLE_COOLDOWN_MS
         else -> 0L
@@ -35,8 +38,10 @@ object GeminiCallPolicy {
     data class Failover(val skipModelMs: Long, val tryNext: Boolean)
 
     const val MINUTE_LIMIT_SKIP_MS = 60 * 1000L
-    const val BUSY_SKIP_MS = 10 * 60 * 1000L
-    const val TIMEOUT_SKIP_MS = 15 * 60 * 1000L
+    const val BUSY_SKIP_MS = 2 * 60 * 1000L
+    const val TIMEOUT_SKIP_MS = 5 * 60 * 1000L
+    /** الحصة المنتهية يُعاد فحصها كل ساعة على الأكثر: رد 429 لا يخصم شيئًا. */
+    const val MAX_QUOTA_SKIP_MS = 60 * 60 * 1000L
     const val MISSING_MODEL_SKIP_MS = 24 * 60 * 60 * 1000L
 
     fun failover(
@@ -50,13 +55,25 @@ object GeminiCallPolicy {
         timedOut -> Failover(TIMEOUT_SKIP_MS, tryNext = true)
         httpCode == 401 || httpCode == 403 -> Failover(0L, tryNext = false)
         isDailyQuotaExhausted(httpCode, body) ->
-            Failover(retryAfterMs(body) ?: msUntilQuotaReset(nowMillis), tryNext = true)
+            Failover(minOf(retryAfterMs(body) ?: msUntilQuotaReset(nowMillis), MAX_QUOTA_SKIP_MS), tryNext = true)
         httpCode == 429 -> Failover(retryAfterMs(body) ?: MINUTE_LIMIT_SKIP_MS, tryNext = true)
         httpCode == 404 -> Failover(MISSING_MODEL_SKIP_MS, tryNext = true)
         httpCode != null && httpCode in 500..599 -> Failover(BUSY_SKIP_MS, tryNext = true)
         // 400 (طلب لا يقبله هذا النموذج) أو 200 برد فارغ/غير صالح: نموذج آخر قد ينجح — بلا تخطٍّ
         else -> Failover(0L, tryNext = true)
     }
+
+    /**
+     * هل الخطأ انقطاع إنترنت فعلي؟ بقية أخطاء الاتصال (مهلة، قطع من الخادم، TLS) تخص ذلك النداء
+     * وحده ولا توقف السلسلة — كانت كلها تُعدّ «لا اتصال» فيتوقف كل شيء 15 دقيقة.
+     */
+    fun isOffline(error: Throwable): Boolean =
+        error is java.net.UnknownHostException || error is java.net.NoRouteToHostException ||
+            (error is java.net.ConnectException)
+
+    /** موعد تشغيل المتابعة بعد توقف أو بقاء مستندات: بين دقيقة وساعة. */
+    fun resumeDelayMs(pauseUntil: Long, nowMillis: Long): Long =
+        (pauseUntil - nowMillis + 5_000L).coerceIn(60_000L, MAX_QUOTA_SKIP_MS)
 
     /** منطقة Google لتجديد الحصة اليومية: منتصف الليل بتوقيت المحيط الهادئ. */
     const val QUOTA_ZONE = "America/Los_Angeles"

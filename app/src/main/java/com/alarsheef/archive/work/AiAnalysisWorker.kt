@@ -8,6 +8,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.alarsheef.archive.ai.ClassifiedLabel
 import com.alarsheef.archive.ai.FaceGroupingEngine
+import com.alarsheef.archive.ai.GeminiCallPolicy
 import com.alarsheef.archive.ai.GeminiClassifier
 import com.alarsheef.archive.ai.GeminiRepository
 import com.alarsheef.archive.ai.InvoiceInfo
@@ -24,6 +25,8 @@ import com.alarsheef.archive.util.DocumentName
 import com.alarsheef.archive.settings.SettingsPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.File
 
 /**
@@ -49,6 +52,8 @@ class AiAnalysisWorker(
         const val ONE_TIME_WORK_NAME = "ai_image_analysis_onetime"
         private const val MAX_PER_RUN = 120
         private const val TAG = "AiAnalysisWorker"
+        private val runLock = Mutex()
+        private val resumeQueued = java.util.concurrent.atomic.AtomicLong(0L)
 
         /** ثقة محلية أقل منها تُعتبر الصورة غامضة → استدعاء سحابي. */
         private const val LOW_CONFIDENCE = 0.60f
@@ -76,7 +81,10 @@ class AiAnalysisWorker(
         private const val MAX_RETRY_FAILURES = 3
     }
 
-    override suspend fun doWork(): Result {
+    /** عامل واحد في كل وقت: المتابعة المؤجلة والتشغيل العادي لا يحلّلان المستند نفسه معًا. */
+    override suspend fun doWork(): Result = runLock.withLock { analyze() }
+
+    private suspend fun analyze(): Result {
         val context = applicationContext
         val repository = ArchiveRepository(context)
         val prefs = SettingsPreferences(context)
@@ -100,6 +108,25 @@ class AiAnalysisWorker(
             }
             prefs.setLocalNamesV2Done()
             Log.i(TAG, "إعادة بناء الأسماء المحلية: $rebuilt ملف")
+        }
+        if (!prefs.amountNamesFixed.first()) {
+            // مرة واحدة: أسماء بُنيت بمبلغ خاطئ (عمولة/ساعة) تُصحَّح من قراءة Gemini المحفوظة — بلا نداء.
+            // لا يُمس إلا اسم ذكي غير مقفول، مبلغ السحابة مكتوب في ورقته وغائب عن اسمه.
+            var fixed = 0
+            for (image in repository.unlockedWithText()) {
+                if (!ArchiveNaming.isSmartName(image.fileName)) continue
+                val meta = repository.observeCloudMeta(image.id).first() ?: continue
+                val text = repository.ocrTextFor(image.id) ?: continue
+                if (!DocumentName.nameMissesAmount(image.fileName, text, meta.amount)) continue
+                val info = InvoiceInfo(meta.vendor, meta.invoiceDate, meta.amount, meta.currency, meta.details, meta.reference)
+                val old = image.fileName
+                if (applyPlannedName(repository, image, text, info, userTypes, refresh = true)) {
+                    fixed++
+                    Log.i(TAG, "تصحيح مبلغ: $old")
+                }
+            }
+            prefs.setAmountNamesFixed()
+            Log.i(TAG, "تصحيح المبالغ: $fixed ملف")
         }
         if (!ocrEnabled && !labelsEnabled && !facesEnabled) return Result.success()
 
@@ -401,6 +428,25 @@ class AiAnalysisWorker(
             if (applyPlannedName(repository, image, text, result.invoice, userTypes, refresh = true)) renamed++
         }
         Log.i(TAG, "إعادة محاولة التسمية: ${candidates.size} مرشّح، صُنِّف $classified، أُعيدت تسمية $renamed")
+        if (repository.smartNameCandidates(since, RETRY_QUERY_LIMIT).any { File(it.storedPath).exists() } &&
+            prefs.hasGeminiQuota(GeminiRepository.DAILY_LIMIT)
+        ) {
+            queueResume(progressed = classified > 0)
+        }
+    }
+
+    /** متابعة واحدة معلّقة على الأكثر. بلا تقدم ولا توقف معلن: ربع ساعة، حتى لا تدور الدفعات بلا فائدة. */
+    private fun queueResume(progressed: Boolean) {
+        val now = System.currentTimeMillis()
+        val delay = when {
+            GeminiRepository.rateLimited -> GeminiCallPolicy.resumeDelayMs(GeminiRepository.cloudPauseUntil.value, now)
+            progressed -> 60_000L
+            else -> 15 * 60_000L
+        }
+        if (resumeQueued.get() > now) return
+        resumeQueued.set(now + delay)
+        AiAnalysisScheduler.resumeLater(applicationContext, delay)
+        Log.i(TAG, "متابعة التسمية بعد ${delay / 1000} ث")
     }
 
     /** يبني الاسم من نص الورقة للأسماء التلقائية، ومنها `مستند_`. بلا Gemini. */

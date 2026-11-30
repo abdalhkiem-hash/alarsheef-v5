@@ -41,7 +41,8 @@ class ArchivePorter(
     private val repository: ArchiveRepository
 ) {
 
-    suspend fun exportTo(destination: Uri, images: List<ArchivedImage>): PorterResult =
+    /** @param withReadings يضم قراءات OCR وGemini (للنسخ الاحتياطي، لا لمشاركة يوم أو شهر مع غيرك). */
+    suspend fun exportTo(destination: Uri, images: List<ArchivedImage>, withReadings: Boolean = false): PorterResult =
         withContext(Dispatchers.IO) {
             try {
                 val output = context.contentResolver.openOutputStream(destination)
@@ -81,6 +82,12 @@ class ArchivePorter(
                                     .put("originalName", image.originalName ?: "")
                                     .put("originalPath", image.originalPath ?: "")
                                     .put("nameLocked", image.nameLocked)
+                                    .apply {
+                                        if (withReadings) {
+                                            val readings = repository.readingsOf(image)
+                                            if (!readings.isEmpty) put(READINGS_KEY, readings.toJson())
+                                        }
+                                    }
                             )
                         }
                         zip.putNextEntry(ZipEntry(METADATA_ENTRY))
@@ -175,6 +182,8 @@ class ArchivePorter(
                         originalName = meta?.optString("originalName"),
                         originalPath = meta?.optString("originalPath"),
                         nameLocked = meta?.optBoolean("nameLocked") ?: false,
+                        contentHash = meta?.optString("contentHash"),
+                        readings = { id -> ArchiveReadings.fromJson(meta?.optJSONObject(READINGS_KEY), id) },
                     )
                     if (result is ImportResult.Added) added++ // مكرر أو فاشل — يُتجاهل بصمت
                 }
@@ -200,6 +209,7 @@ class ArchivePorter(
     private companion object {
         const val TAG = "ArchivePorter"
         const val METADATA_ENTRY = "metadata.json"
+        const val READINGS_KEY = "readings"
     }
 }
 

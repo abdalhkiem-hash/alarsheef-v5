@@ -43,9 +43,10 @@ object GeminiClassifier {
             usePro = usePro,
             jsonSchema = if (includeText) SCHEMA_WITH_TEXT else SCHEMA,
             maxImageDimension = if (includeText) 1600 else 1024,
-            // رد لا يُفهم (JSON ناقص/بلا وسوم) يُعدّ فشلًا لذلك النموذج فيُجرَّب التالي
-            // وحين طُلب النص فالرد بلا fullText ناقص (يفعله النموذج الخفيف أحيانًا) — الاسم يُبنى منه
-            accept = { reply -> parse(reply)?.let { !includeText || !it.text.isNullOrBlank() } == true },
+            maxOutputTokens = if (includeText) 6144 else 2048,
+            // رد لا يُفهم (JSON ناقص/بلا وسوم) يُعدّ فشلًا لذلك النموذج فيُجرَّب التالي. النص مضمون بالمخطط
+            // (required)؛ رفض الرد لغيابه كان يحرق حصة كل النماذج على ردود سليمة.
+            accept = { parse(it) != null },
         ) ?: return null
         return parse(json)
     }
@@ -89,11 +90,15 @@ object GeminiClassifier {
         GeminiClassification(labels, description, invoice, fullText)
     }.getOrNull()?.takeIf { it.labels.isNotEmpty() || it.description.isNotBlank() }
 
-    /** المخطط نفسه مع حقل النص الكامل (غير مطلوب، فلا يُفشل الرد إن غاب). */
+    /** المخطط نفسه مع النص الكامل، إلزاميًا وأولًا: النماذج الخفيفة تُسقط الحقل الاختياري. */
     private val SCHEMA_WITH_TEXT: String by lazy {
         SCHEMA.replace(
             "\"description\": {\"type\": \"STRING\"},",
             "\"description\": {\"type\": \"STRING\"},\n    \"fullText\": {\"type\": \"STRING\"},"
+        ).replace(
+            "\"required\": [\"labels\", \"description\"]",
+            "\"required\": [\"fullText\", \"labels\", \"description\"],\n" +
+                "\"propertyOrdering\": [\"fullText\", \"labels\", \"description\", \"invoice\"]"
         )
     }
 

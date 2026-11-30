@@ -364,6 +364,92 @@ class DocumentNameTest {
         )
     }
 
+    // ---------- إشعارات جوالي الحقيقية: القيمة قبل عنوانها (30/11/2026) ----------
+
+    @Test
+    fun jawali_valueBeforeLabel_amountNotCommission() {
+        // كان: ..._0ر.ي_726
+        val f = DocumentName.read("إشتراك باقات\n777700239 من محفظة\n-726.00 YER المبلغ\n-0.00 YER العمولة\nACCEPTED الحالة")
+        assertEquals("726", f.amount)
+        assertEquals("ر.ي", f.currency)
+        // كان: ..._360ر.ي
+        val g = DocumentName.read("حوالات\n62861542 رقم الحوالة / كود العملية\n-100,000.00 YER المبلغ\n-360.00 YER العمولة\n00:26:54 05/11/2026 وقت العملية")
+        assertEquals("100000", g.amount)
+        assertEquals("62861542", g.nameReference)
+    }
+
+    @Test
+    fun jawali_valueOnLineAboveLabel_amountNotCommission() {
+        val f = DocumentName.read("حوالات\n1162751084\nرقم الحوالة / كود العملية\nALAEMTEAZ\nإلى\n-50,640.00 YER\nالمبلغ\n-360.00 YER\nالعمولة\n17:56:35 03/11/2026\nوقت العملية")
+        assertEquals("50640", f.amount)
+        assertEquals("1162751084", f.nameReference)
+    }
+
+    @Test
+    fun jawali_incoming_clockIsNotTheAmount() {
+        // كان: ..._17ر.ي من 17:14:49
+        val f = DocumentName.read("تحويل لمشترك\n+500,000.00 YER المبلغ\nACCEPTED الحالة\n17:14:49 03/11/2026 وقت العملية\nEKY5x7d3 رقم الحوالة / كود العملية")
+        assertEquals("500000", f.amount)
+        assertEquals("EKY5x7d3", f.nameReference)
+    }
+
+    @Test
+    fun cloudAmount_winsOnlyWhenWrittenOnThePaper() {
+        val f = DocumentName.read("حوالة\nالمبلغ: 5000 ريال\nالصافي: 4900 ريال")
+        assertEquals("حوالة_2026-12-31_5000ر.ي", DocumentName.compose(f, "2026-12-31", gapAmount = "5,000.00", gapCurrency = "YER"))
+        assertEquals("حوالة_2026-12-31_4900ريال", DocumentName.compose(f, "2026-12-31", gapAmount = "777", gapCurrency = "YER"))
+    }
+
+    @Test
+    fun exchangeNotice_accountAmountWins_overCloudTotalWithFee() {
+        val columns = "سند إشعار مدين\nرقم المستند : 45604\nمبلغ الحساب\nعملة الحساب\nالعمولة\nالإجمالي\n1,986,000\nريال يمني\n100 ريال يمني\n1,986,100"
+        val oneLine = "سند إشعار مدين رقم المستند : 219358 مبلغ الحساب عملة الحساب العمولة الإجمالي 149,500 ريال يمني 500 ريال يمني 150,000 مائة وخمسون ألف"
+        val qasimi = "إشعار مدين 399881 عملة الحساب مبلغ الحساب خدمات التحويل ريال يمني #199,500# 500 خمسمائة ريال الإجمالي 200,000 ريال يمني"
+        assertEquals("1986000", DocumentName.read(columns).amount)
+        for ((text, total, account) in listOf(
+            Triple(columns, "1,986,100", "_1986000ر.ي"),
+            Triple(oneLine, "150,000", "_149500ر.ي"),
+            Triple(qasimi, "200,000", "_199500ر.ي"),
+        )) {
+            val name = DocumentName.compose(DocumentName.read(text), "2026-11-29", gapAmount = total, gapCurrency = "ريال يمني")!!
+            assertTrue(name, name.contains(account))
+            assertTrue(DocumentName.nameMissesAmount("إشعار-مدين_2026-11-29_" + total.replace(",", "") + "ر.ي.webp", text, total))
+        }
+    }
+
+    @Test
+    fun qasimi_hashedAmountOnItsOwnLine() {
+        val t = "إشعار مدين\nعملة الحساب\nمبلغ الحساب\nخدمات التحويل\nريال يمني\n#329,500#\n500\nخمسمائة ريال يمني لاغير\nالإجمالي\n330,000 ريال يمني"
+        assertEquals("إشعار-مدين_2026-11-02_329500ر.ي", DocumentName.compose(DocumentName.read(t), "2026-11-02", gapAmount = "330,000", gapCurrency = "ريال يمني"))
+        val u = "إشعار مدين\nعملة الحساب مبلغ الحساب خدمات التحويل\nريال يمني #99,700# 300 ثلاثمائة ريال يمني لاغير\nالإجمالي 100,000 ريال يمني"
+        assertEquals("إشعار-مدين_2026-11-24_99700ر.ي", DocumentName.compose(DocumentName.read(u), "2026-11-24", gapAmount = "100,000", gapCurrency = "ريال يمني"))
+    }
+
+    @Test
+    fun cashBoxSheet_hasTypeButNoAmount() {
+        val t = "رقم الحركة : 306\nحركة الصندوق الرئيسي\n1 | 9,960 | نقديه\n2 | 381,000 ريال | صرف قيمة فاتورة"
+        val name = DocumentName.compose(DocumentName.read(t), "2026-11-02", gapVendor = "مكتب الدكتور أيمن", gapAmount = "381,000", gapCurrency = "YER")!!
+        assertTrue(name, name.startsWith("حركة-صندوق_") && name.endsWith("_2026-11-02_306"))
+        assertTrue(DocumentName.nameMissesAmount("فاتورة_مكتب_2026-11-02_1ر.س_1.webp", t, "381,000"))
+        assertTrue(!DocumentName.nameMissesAmount("$name.webp", t, "381,000"))
+    }
+
+    @Test
+    fun cashBoxSheet_cloudAmountIsNotConfirmed() {
+        val f = DocumentName.read("حركة الصندوق الرئيسي\n1 | 78,000 | نقديه\n2 | 15,000 | صرف")
+        assertTrue(f.manyAmounts)
+    }
+
+    @Test
+    fun nameMissesAmount_flagsOnlyWrongNames() {
+        assertTrue(DocumentName.nameMissesAmount("مستند_جوالي_2026-11-04_0ر.ي_726.webp", "-726.00 YER المبلغ\n-0.00 YER العمولة", "-726.00"))
+        val text = "تحويل لمشترك\n-16,500.00 YER المبلغ\n-0.00 YER العمولة"
+        assertTrue(DocumentName.nameMissesAmount("حوالة_جوالي_2026-11-04_0ر.ي_909.webp", text, "-16,500.00"))
+        assertTrue(!DocumentName.nameMissesAmount("حوالة_جوالي_2026-11-04_16500ر.ي_909.webp", text, "-16,500.00"))
+        // مبلغ سحابة غير مكتوب على الورقة: يُحتكم إلى مبلغ الورقة
+        assertTrue(!DocumentName.nameMissesAmount("حوالة_جوالي_2026-11-04_16500ر.ي.webp", text, "99"))
+    }
+
     @Test
     fun paperDate_mustBeNearTheArchiveDay() {
         assertTrue(DocumentName.plausibleDate("2026-10-01", "2026-10-01"))

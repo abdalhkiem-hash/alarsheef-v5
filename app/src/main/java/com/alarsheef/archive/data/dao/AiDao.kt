@@ -151,6 +151,17 @@ interface AiDao {
     )
     suspend fun namedGroupsForImages(ids: List<Long>): List<String>
 
+    // ---------- قراءات ملف واحد للنسخ الاحتياطي ----------
+
+    @Query("SELECT * FROM ocr_texts WHERE imageId = :imageId")
+    suspend fun ocrOnce(imageId: Long): OcrText?
+
+    @Query("SELECT * FROM ai_cloud_meta WHERE imageId = :imageId")
+    suspend fun cloudMetaOnce(imageId: Long): AiCloudMeta?
+
+    @Query("SELECT * FROM image_labels WHERE imageId = :imageId ORDER BY id")
+    suspend fun labelRowsOnce(imageId: Long): List<ImageLabel>
+
     // ---------- استعلامات مساعدة للبحث والاقتراحات ----------
 
     @Query("SELECT label FROM image_labels WHERE imageId = :imageId")

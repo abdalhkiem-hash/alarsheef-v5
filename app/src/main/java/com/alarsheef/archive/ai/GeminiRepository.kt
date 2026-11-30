@@ -34,19 +34,18 @@ object GeminiRepository {
 
     /**
      * سلسلة النماذج مرتبة من الأدق إلى الأخف (فُحصت على المفتاح 24/11/2026).
-     * لكل نموذج حصته اليومية المستقلة في الطبقة المجانية (20 طلبًا)، فالسلسلة كلها ~140 طلبًا يوميًا.
+     * لكل نموذج حصته اليومية المستقلة في الطبقة المجانية (20 طلبًا لنماذج flash، وأكثر للخفيفة).
      * أي فشل في نموذج (حصة، ازدحام 503، غير موجود 404، مهلة، رد فارغ أو غير صالح) ينقل النداء نفسه
-     * فورًا إلى التالي: الدقة أولًا ثم الاستمرارية. `gemini-3.5-flash` حُذف لأنه يتشارك حصة 3.6.
+     * فورًا إلى التالي: الدقة أولًا ثم الاستمرارية. أسماء تتشارك حصة غيرها حُذفت:
+     * 3.5-flash (=3.6) و3.7-flash (=3.8) وflash-lite-latest (=3.5-flash-lite) (قيس 30/11/2026).
      * نماذج 2.5 تعيد 404 على هذا المفتاح، وPro ترفضه الطبقة المجانية.
      */
     val MODEL_CHAIN: List<String> = listOf(
         "gemini-3.8-flash",
-        "gemini-3.7-flash",
         "gemini-3.6-flash",
         "gemini-3-flash-preview",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
-        "gemini-flash-lite-latest",
     )
 
     /** النموذج المفضّل (رأس السلسلة). */
@@ -55,11 +54,20 @@ object GeminiRepository {
     /** حد Google المجاني اليومي لكل نموذج (رد 429 الفعلي: quotaValue = 20). */
     const val PER_MODEL_DAILY_LIMIT = 20
 
-    /** سقف محاولات سحابية يومية يُحترم قبل أي استدعاء: حصص نماذج السلسلة معًا. */
-    const val DAILY_LIMIT = PER_MODEL_DAILY_LIMIT * 7
+    /**
+     * سقف أمان محلي فقط. الحد الحقيقي رد 429 من Google: النماذج الخفيفة تسمح بأكثر من 20
+     * (3.5-flash-lite حلّل 55 في يوم واحد، قيس 30/11/2026) فلا يوقفها عدّاد محلي تخميني.
+     */
+    const val DAILY_LIMIT = 500
 
     /** متى يعود كل نموذج للخدمة بعد فشله. يُحفظ على القرص فلا يُحرق نداء فاشل مع كل دفعة أو تشغيل. */
     private val skipUntil = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private val skipReason = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** متى يعود النموذج ولماذا توقف (لشاشة الفحص)؛ null = متاح الآن. */
+    fun skipInfo(model: String): Pair<Long, String>? =
+        skipUntil[model]?.takeIf { it > System.currentTimeMillis() }?.let { it to skipReason[model].orEmpty() }
 
     @Volatile
     private var store: android.content.SharedPreferences? = null
@@ -77,7 +85,11 @@ object GeminiRepository {
         prefs.all.forEach { (key, value) ->
             if (!key.startsWith(SKIP_PREFIX) && !key.startsWith(OLD_PREFIX)) return@forEach
             if (value is Long && value > now) {
-                skipUntil[key.removePrefix(SKIP_PREFIX).removePrefix(OLD_PREFIX)] = value
+                // حالة حفظها إصدار سابق قد تمتد ساعات: تُقصّ إلى حد إعادة الفحص
+                skipUntil[key.removePrefix(SKIP_PREFIX).removePrefix(OLD_PREFIX)] =
+                    minOf(value, now + GeminiCallPolicy.MAX_QUOTA_SKIP_MS)
+                val model = key.removePrefix(SKIP_PREFIX).removePrefix(OLD_PREFIX)
+                skipReason[model] = prefs.getString(REASON_PREFIX + model, null).orEmpty()
             } else {
                 stale += key
             }
@@ -88,6 +100,7 @@ object GeminiRepository {
 
     private const val SKIP_PREFIX = "skip_"
     private const val OLD_PREFIX = "exhausted_"
+    private const val REASON_PREFIX = "reason_"
 
     private fun isSkipped(model: String): Boolean =
         (skipUntil[model] ?: 0L) > System.currentTimeMillis()
@@ -100,7 +113,8 @@ object GeminiRepository {
         if (ms <= 0L) return
         val until = System.currentTimeMillis() + ms
         skipUntil[model] = until
-        store?.edit()?.putLong(SKIP_PREFIX + model, until)?.apply()
+        skipReason[model] = reason
+        store?.edit()?.putLong(SKIP_PREFIX + model, until)?.putString(REASON_PREFIX + model, reason)?.apply()
         Log.w(TAG, "تخطّي $model حتى ${java.util.Date(until)}: $reason")
         refreshPause()
     }
@@ -149,7 +163,7 @@ object GeminiRepository {
 
     private const val BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models/"
     private const val CONNECT_TIMEOUT_MS = 20_000
-    private const val READ_TIMEOUT_MS = 45_000
+    private const val READ_TIMEOUT_MS = 35_000
     private const val MAX_OCR_DIMENSION = 1600
     private const val MAX_CLASSIFY_DIMENSION = 1024
 
@@ -178,6 +192,7 @@ object GeminiRepository {
         usePro: Boolean,
         jsonSchema: String? = null,
         maxImageDimension: Int = MAX_CLASSIFY_DIMENSION,
+        maxOutputTokens: Int = 6144,
         accept: (String) -> Boolean = { true },
     ): String? = withContext(Dispatchers.IO) {
         if (!isConfigured() || rateLimited) return@withContext null
@@ -191,6 +206,9 @@ object GeminiRepository {
                 )
             }
             val generationConfig = JSONObject().put("temperature", 0.1)
+                // سقف يقطع التكرار اللانهائي، وتفكير قليل: قراءة ورقة لا تحتاجه وكان يطيل الرد حتى المهلة
+                .put("maxOutputTokens", maxOutputTokens)
+                .put("thinkingConfig", JSONObject().put("thinkingLevel", "low"))
             if (jsonSchema != null) {
                 generationConfig
                     .put("responseMimeType", "application/json")
@@ -207,10 +225,16 @@ object GeminiRepository {
 
         for (model in MODEL_CHAIN) {
             if (isSkipped(model)) continue
-            val attempt = callModel(model, body)
-            if (attempt.text != null && accept(attempt.text)) {
+            var attempt = callModel(model, body)
+            if (attempt.httpCode == 400) {
+                // نموذج لا يقبل thinkingConfig: المحاولة نفسها بدونه (رد 400 لا يخصم حصة)
+                val plain = JSONObject(body).apply { optJSONObject("generationConfig")?.remove("thinkingConfig") }.toString()
+                attempt = callModel(model, plain)
+            }
+            val reply = attempt.text
+            if (reply != null && accept(reply)) {
                 lastAnswered = model
-                return@withContext attempt.text
+                return@withContext reply
             }
             val decision = GeminiCallPolicy.failover(
                 attempt.httpCode, attempt.errorBody, attempt.timedOut, attempt.offline,
@@ -219,7 +243,7 @@ object GeminiRepository {
             val reason = when {
                 attempt.offline -> "لا اتصال"
                 attempt.timedOut -> "انتهت المهلة"
-                attempt.httpCode in 200..299 -> "رد فارغ أو غير صالح"
+                attempt.httpCode in 200..299 -> "رد فارغ أو غير صالح ${attempt.finish}"
                 else -> "HTTP ${attempt.httpCode}"
             }
             Log.w(TAG, "فشل $model ($reason)${if (decision.tryNext) "، الانتقال إلى التالي" else ""}")
@@ -239,6 +263,7 @@ object GeminiRepository {
         val errorBody: String = "",
         val timedOut: Boolean = false,
         val offline: Boolean = false,
+        val finish: String = "",
     )
 
     private fun callModel(model: String, body: String): Attempt = try {
@@ -255,7 +280,10 @@ object GeminiRepository {
             val stream = if (code in 200..299) connection.inputStream else connection.errorStream
             val response = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
             if (code in 200..299) {
-                Attempt(firstText(response)?.takeIf { it.isNotBlank() }, code)
+                val finish = runCatching {
+                    JSONObject(response).optJSONArray("candidates")?.optJSONObject(0)?.optString("finishReason")
+                }.getOrNull().orEmpty()
+                Attempt(firstText(response)?.takeIf { it.isNotBlank() }, code, finish = finish)
             } else {
                 Attempt(null, code, errorBody = response)
             }
@@ -265,8 +293,9 @@ object GeminiRepository {
     } catch (e: java.net.SocketTimeoutException) {
         Attempt(null, null, timedOut = true)
     } catch (e: IOException) {
-        // لا اتصال بالإنترنت (لا DNS، لا شبكة): يوقف السلسلة كلها
-        Attempt(null, null, offline = true)
+        // انقطاع فعلي فقط يوقف السلسلة؛ قطع الخادم للاتصال يُعامل كمهلة ويُجرَّب التالي
+        Log.w(TAG, "خطأ اتصال مع $model: ${e.javaClass.simpleName}: ${e.message}")
+        if (GeminiCallPolicy.isOffline(e)) Attempt(null, null, offline = true) else Attempt(null, null, timedOut = true)
     } catch (e: Exception) {
         Log.w(TAG, "فشل استدعاء $model: ${e.javaClass.simpleName}: ${e.message}")
         Attempt(null, null)
@@ -276,31 +305,19 @@ object GeminiRepository {
     class PingResult(val httpCode: Int?, val networkFailed: Boolean, val millis: Long)
 
     /**
-     * نداء نصي صغير جدًا لنموذج معيّن للتحقق من المفتاح والنموذج.
-     * لا يخصم من الحصة اليومية ولا يفعّل تهدئة الاستدعاءات ([pauseFor])، فلا يؤثر على التحليل الفعلي.
+     * قراءة بيانات النموذج (GET) للتحقق من المفتاح والنموذج والشبكة. لا توليد، فلا تخصم من حصة
+     * Google (كان الفحص يرسل نداء توليد يخصم طلبًا من العشرين في كل ضغطة)، ولا تفعّل تهدئة الاستدعاءات ([pauseFor])، فلا يؤثر على التحليل الفعلي.
      */
     suspend fun ping(model: String): PingResult = withContext(Dispatchers.IO) {
         val started = System.currentTimeMillis()
         if (!isConfigured()) return@withContext PingResult(null, false, 0L)
         try {
-            val body = JSONObject()
-                .put(
-                    "contents",
-                    org.json.JSONArray().put(
-                        JSONObject().put("role", "user")
-                            .put("parts", org.json.JSONArray().put(JSONObject().put("text", "اكتب كلمة: تم")))
-                    )
-                )
-                .put("generationConfig", JSONObject().put("temperature", 0.0))
-            val connection = URL("${BASE_URL}$model:generateContent").openConnection() as HttpURLConnection
+            val connection = URL("${BASE_URL}$model").openConnection() as HttpURLConnection
             try {
-                connection.requestMethod = "POST"
+                connection.requestMethod = "GET"
                 connection.connectTimeout = CONNECT_TIMEOUT_MS
-                connection.readTimeout = READ_TIMEOUT_MS
-                connection.doOutput = true
-                connection.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                connection.readTimeout = CONNECT_TIMEOUT_MS
                 connection.setRequestProperty("x-goog-api-key", BuildConfig.GEMINI_API_KEY)
-                connection.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
                 val code = connection.responseCode
                 // يُستهلك الرد حتى يُغلق الاتصال نظيفًا
                 (if (code in 200..299) connection.inputStream else connection.errorStream)?.use { it.readBytes() }
@@ -309,7 +326,8 @@ object GeminiRepository {
                 connection.disconnect()
             }
         } catch (e: IOException) {
-            PingResult(null, true, System.currentTimeMillis() - started)
+            // بطء الخادم ليس انقطاع إنترنت
+            PingResult(if (GeminiCallPolicy.isOffline(e)) null else 504, GeminiCallPolicy.isOffline(e), System.currentTimeMillis() - started)
         } catch (e: Exception) {
             PingResult(null, false, System.currentTimeMillis() - started)
         }

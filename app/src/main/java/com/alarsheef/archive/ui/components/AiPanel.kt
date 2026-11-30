@@ -107,7 +107,7 @@ fun AiPanelContent(
                 modifier = Modifier.padding(top = 6.dp)
             )
             quota.let { q ->
-                NoteSmall("استهلاك اليوم: ${q.used} من ${q.limit} استدعاء (يصفَّر كل يوم)", Modifier.padding(top = 4.dp))
+                NoteSmall("حُلِّل اليوم: ${q.used} (الحد الفعلي يحدده Google لكل نموذج)", Modifier.padding(top = 4.dp))
             }
             BtnOutline(
                 if (checking) "جارٍ الفحص…" else "فحص الاتصال بـ Gemini",
@@ -135,7 +135,9 @@ fun AiPanelContent(
                     val ok = GeminiHealth.isOk(r.status)
                     val seconds = String.format(java.util.Locale.ROOT, "%.1f", r.millis / 1000.0)
                     Text(
-                        "${r.model}: ${GeminiHealth.message(r.status)}" + if (ok) " ($seconds ث)" else r.httpCode?.let { " [HTTP $it]" }.orEmpty(),
+                        "${r.model}: ${GeminiHealth.message(r.status)}" + if (ok) " ($seconds ث)" else r.until?.let {
+                            " — يُعاد " + java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT).format(java.util.Date(it))
+                        } ?: r.httpCode?.let { " [HTTP $it]" }.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
                         color = if (ok) TealBright else MaterialTheme.colorScheme.error,
                         modifier = Modifier.padding(top = 4.dp)
@@ -154,7 +156,7 @@ fun AiPanelContent(
                     },
                     modifier = Modifier.padding(top = 10.dp)
                 )
-                NoteSmall("يعالج حتى ${GeminiRepository.DAILY_LIMIT} مستندًا في اليوم (نداء لكل مستند) ويكمل في اليوم التالي بالزر نفسه.")
+                NoteSmall("يعالج ما تسمح به حصة Google اليومية (نداء لكل مستند) ويكمل في اليوم التالي بالزر نفسه.")
             }
             Text(
                 "تُستدعى السحابة للصور الغامضة أو الثقة المنخفضة والمستندات فقط، " +

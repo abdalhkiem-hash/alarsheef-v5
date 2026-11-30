@@ -244,7 +244,8 @@ fun AddFab(
             containerColor = com.alarsheef.archive.ui.theme.Accent,
             contentColor = com.alarsheef.archive.ui.theme.OnAccent,
             text = { Text("إضافة") },
-            icon = { Icon(Icons.Filled.CameraAlt, contentDescription = null) }
+            // نص هذا الزر لا يصل إلى قارئ الشاشة في Material3؛ وصف الأيقونة هو اسمه المسموع
+            icon = { Icon(Icons.Filled.CameraAlt, contentDescription = "إضافة") }
         )
         ArsheefDropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
             ArsheefMenuItem(
