@@ -9,6 +9,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Tag
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.AccountBalanceWallet
@@ -22,6 +27,10 @@ import com.alarsheef.archive.ui.theme.GradientEnd
 import com.alarsheef.archive.ui.theme.TextMuted
 import com.alarsheef.archive.data.entities.ContentVerified
 import com.alarsheef.archive.util.ArchiveNaming
+import com.alarsheef.archive.util.PdfPages
+import com.alarsheef.archive.ui.components.PdfPagesColumn
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import android.widget.Toast
 import com.alarsheef.archive.ui.components.CountBadge
 import com.alarsheef.archive.ui.components.IconTile
 import androidx.compose.foundation.clickable
@@ -247,12 +256,13 @@ fun FilesScreen(
     fun shareScope() {
         scope.launch {
             val uris = images.mapNotNull { repository.getShareUri(it) }
-            if (uris.isNotEmpty()) shareUris(uris, "image/*")
+            if (uris.isNotEmpty()) shareUris(uris, com.alarsheef.archive.util.ShareMime.of(images))
         }
     }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        // فوق شريط التحديد: كانت الرسالة تغطي أزرار مشاركة/نقل/حذف فلا تستجيب حتى تختفي
+        snackbarHost = { SnackbarHost(snackbarHostState, Modifier.padding(bottom = if (hasSelection) 110.dp else 0.dp)) },
         topBar = {
             if (hasSelection) {
                 GlassTopBar(
@@ -399,7 +409,7 @@ fun FilesScreen(
                     TextButton(onClick = {
                         shareDialogOpen = false
                         val uris = selectedImages.map { repository.getShareUri(it) }
-                        shareUris(uris, "image/*")
+                        shareUris(uris, com.alarsheef.archive.util.ShareMime.of(selectedImages))
                     }) { Text("مشاركة كل ملف لحاله") }
                     TextButton(onClick = {
                         shareDialogOpen = false
@@ -426,7 +436,7 @@ fun FilesScreen(
             images = filtered,
             startIndex = idx,
             onClose = { viewerIndex = null },
-            onShare = { img -> shareUris(listOf(repository.getShareUri(img)), "image/*") }
+            onShare = { img -> shareUris(listOf(repository.getShareUri(img)), com.alarsheef.archive.util.ShareMime.of(listOf(img))) }
         )
     }
 
@@ -608,12 +618,24 @@ private fun ImageViewer(
 ) {
     val pagerState = rememberPagerState(initialPage = startIndex) { images.size }
     val viewerScope = rememberCoroutineScope()
+    val viewerContext = androidx.compose.ui.platform.LocalContext.current
     var renaming by remember { mutableStateOf<ArchivedImage?>(null) }
     // التكبير للصفحة الحالية فقط (يُصفَّر عند تغيير الصفحة) — مرفوع هنا ليتحكم به زرا + و−
     var zoom by remember { mutableStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    // التفاصيل مطوية افتراضيًا ليأخذ عرض الصورة أكبر مساحة ممكنة
+    var showInfo by remember { mutableStateOf(false) }
+    var areaSize by remember { mutableStateOf(IntSize.Zero) }
     val page = pagerState.currentPage
     val current = images.getOrNull(page)
+
+    /** يمنع سحب الصورة المكبّرة خارج حدودها: أقصى إزاحة = نصف الزيادة الناتجة عن التكبير. */
+    fun clampOffset(value: Offset, scale: Float): Offset {
+        if (scale <= 1f) return Offset.Zero
+        val maxX = areaSize.width * (scale - 1f) / 2f
+        val maxY = areaSize.height * (scale - 1f) / 2f
+        return Offset(value.x.coerceIn(-maxX, maxX), value.y.coerceIn(-maxY, maxY))
+    }
 
     BackHandler(onBack = onClose)
     LaunchedEffect(page) {
@@ -624,25 +646,44 @@ private fun ImageViewer(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Brush.verticalGradient(listOf(GradientStart, GradientMid, GradientEnd)))
+            .background(Brush.verticalGradient(listOf(Color(0xFF05090F), Color(0xFF0A1118), Color(0xFF0A1118))))
     ) {
         Column(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
-            // شريط علوي زجاجي (تصميم 6): رجوع يمين، اسم الملف وسط، تسمية ومشاركة يسار
+            // شريط علوي زجاجي (تصميم 6): رجوع يمين، اسم الملف وسط، تفاصيل وتسمية ومشاركة يسار
             GlassTopBar(
                 title = current?.fileName ?: "",
                 onBack = onClose,
                 actions = {
+                    GlassIconButton(
+                        Icons.Filled.Info, "التفاصيل", { showInfo = !showInfo },
+                        tint = if (showInfo) Accent else Color.White
+                    )
+                    if (current != null && PdfPages.isPdf(current.storedPath)) {
+                        GlassIconButton(Icons.AutoMirrored.Filled.OpenInNew, "فتح بتطبيق PDF", {
+                            val uri = repository.getShareUri(current)
+                            val view = Intent(Intent.ACTION_VIEW)
+                                .setDataAndType(uri, "application/pdf")
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            runCatching { viewerContext.startActivity(view) }.onFailure {
+                                Toast.makeText(viewerContext, "لا يوجد تطبيق لفتح ملفات PDF", Toast.LENGTH_SHORT).show()
+                            }
+                        })
+                    }
                     GlassIconButton(Icons.Filled.Edit, "إعادة تسمية", { renaming = current })
                     GlassIconButton(Icons.Filled.Share, "مشاركة", { current?.let(onShare) })
                 }
             )
 
-            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                // الصفحات المجاورة تظهر جزئيًا على الجانبين (contentPadding) كما في التصميم
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .onSizeChanged { areaSize = it }
+            ) {
+                // الصورة بعرض الشاشة كاملًا بلا بطاقة ولا هوامش؛ التنقّل بالسحب أو بالسهمين
                 HorizontalPager(
                     state = pagerState,
-                    contentPadding = PaddingValues(horizontal = 40.dp, vertical = 8.dp),
-                    pageSpacing = 12.dp,
+                    pageSpacing = 16.dp,
                     modifier = Modifier.fillMaxSize()
                 ) { index ->
                     // القائمة قد تقصر أثناء العرض (حذف/رفض بالخلفية) قبل أن يُحدَّث عدد الصفحات
@@ -651,9 +692,19 @@ private fun ImageViewer(
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .clip(RoundedCornerShape(Radius.Hero))
-                            .background(Glass)
-                            .border(1.dp, GlassBorder, RoundedCornerShape(Radius.Hero))
+                            // نقرتان: تكبير إلى 2.5× ثم عودة للحجم الكامل
+                            .pointerInput(index, isCurrent) {
+                                detectTapGestures(onDoubleTap = {
+                                    if (isCurrent) {
+                                        if (zoom > 1f) {
+                                            zoom = 1f
+                                            offset = Offset.Zero
+                                        } else {
+                                            zoom = 2.5f
+                                        }
+                                    }
+                                })
+                            }
                             .pointerInput(index, isCurrent) {
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
@@ -666,15 +717,15 @@ private fun ImageViewer(
                                         val panChange = event.calculatePan()
                                         if (pressedCount >= 2) {
                                             // إصبعان فأكثر: تقريب/تصغير، وتحريك داخل الصورة عند التكبير فقط
-                                            val newScale = (zoom * zoomChange).coerceIn(1f, 5f)
+                                            val newScale = (zoom * zoomChange).coerceIn(1f, 6f)
                                             zoom = newScale
-                                            offset = if (newScale <= 1f) Offset.Zero else offset + panChange
+                                            offset = clampOffset(offset + panChange, newScale)
                                             if (zoomChange != 1f || panChange != Offset.Zero) {
                                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                                             }
                                         } else if (zoom > 1f && panChange != Offset.Zero) {
                                             // إصبع واحد والصورة مكبّرة: تحريك داخلها دون تغيير الصفحة
-                                            offset += panChange
+                                            offset = clampOffset(offset + panChange, zoom)
                                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                                         }
                                     }
@@ -682,20 +733,25 @@ private fun ImageViewer(
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        AsyncImage(
-                            model = File(img.storedPath),
-                            contentDescription = img.fileName,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(8.dp)
-                                .graphicsLayer(
-                                    scaleX = if (isCurrent) zoom else 1f,
-                                    scaleY = if (isCurrent) zoom else 1f,
-                                    translationX = if (isCurrent) offset.x else 0f,
-                                    translationY = if (isCurrent) offset.y else 0f
-                                )
-                        )
+                        val zoomLayer = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(
+                                scaleX = if (isCurrent) zoom else 1f,
+                                scaleY = if (isCurrent) zoom else 1f,
+                                translationX = if (isCurrent) offset.x else 0f,
+                                translationY = if (isCurrent) offset.y else 0f
+                            )
+                        if (PdfPages.isPdf(img.storedPath)) {
+                            // ملف PDF يبقى PDF: صفحاته تُرسم عند العرض فقط
+                            PdfPagesColumn(File(img.storedPath), zoomLayer)
+                        } else {
+                            AsyncImage(
+                                model = File(img.storedPath),
+                                contentDescription = img.fileName,
+                                contentScale = ContentScale.Fit,
+                                modifier = zoomLayer
+                            )
+                        }
                     }
                 }
                 // سهما التنقّل: في RTL الصفحة السابقة يمينًا والتالية يسارًا
@@ -713,13 +769,11 @@ private fun ImageViewer(
                         modifier = Modifier.align(Alignment.CenterEnd).padding(end = 4.dp)
                     )
                 }
-            }
-
-            // مؤشر الصفحات + عدّاد + عناصر التكبير
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
+                // عدّاد الصفحات وأزرار التكبير فوق الصورة بدل صفٍّ مستقل يأخذ من مساحتها
+                Column(
+                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
                 if (images.size in 2..9) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         repeat(images.size) { i ->
@@ -746,8 +800,8 @@ private fun ImageViewer(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         IconButton(onClick = {
-                            zoom = (zoom - 0.5f).coerceIn(1f, 5f)
-                            if (zoom <= 1f) offset = Offset.Zero
+                            zoom = (zoom - 0.5f).coerceIn(1f, 6f)
+                            offset = clampOffset(offset, zoom)
                         }) { Icon(Icons.Filled.Remove, contentDescription = "تصغير", tint = Color.White) }
                         Text(
                             "${(zoom * 100).roundToInt()}%",
@@ -757,14 +811,15 @@ private fun ImageViewer(
                             modifier = Modifier.width(56.dp),
                             textAlign = TextAlign.Center
                         )
-                        IconButton(onClick = { zoom = (zoom + 0.5f).coerceIn(1f, 5f) }) {
+                        IconButton(onClick = { zoom = (zoom + 0.5f).coerceIn(1f, 6f) }) {
                             Icon(Icons.Filled.Add, contentDescription = "تكبير", tint = Color.White)
                         }
                     }
                 }
+                }
             }
 
-            if (current != null) ViewerInfoPanel(repository, current)
+            if (showInfo && current != null) ViewerInfoPanel(repository, current)
         }
 
         renaming?.let { img ->
@@ -834,6 +889,22 @@ private fun ViewerInfoPanel(repository: ArchiveRepository, current: ArchivedImag
                     }
                 )
                 DetailItem(Icons.Filled.CalendarMonth, "التاريخ", cloudMeta?.invoiceDate)
+            }
+            cloudMeta?.reference?.takeIf { it.isNotBlank() }?.let { ref ->
+                Row(modifier = Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Filled.Tag, contentDescription = null, tint = Accent, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text("المرجع: ", style = MaterialTheme.typography.bodyMedium, color = TextMuted)
+                    // أرقام المرجع تُعرض LTR وقابلة للنسخ حتى لا ينعكس ترتيب رموزها داخل نص عربي
+                    androidx.compose.foundation.text.selection.SelectionContainer {
+                        Text(
+                            "⁦$ref⁩",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
             }
 
             if (aiLabels.isNotEmpty()) {

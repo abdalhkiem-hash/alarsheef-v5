@@ -7,12 +7,11 @@ import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
 import androidx.documentfile.provider.DocumentFile
+import com.alarsheef.archive.onedrive.OneDriveAuth
+import com.alarsheef.archive.onedrive.OneDriveClient
 import com.alarsheef.archive.util.PermissionUtils
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
-import com.alarsheef.archive.ai.DocumentShape
-import com.alarsheef.archive.ai.OcrEngine
-import com.alarsheef.archive.ai.SmartClassifier
 import com.alarsheef.archive.data.entities.ContentVerified
 import com.alarsheef.archive.data.entities.SourceApp
 import com.alarsheef.archive.data.repository.ArchiveRepository
@@ -38,19 +37,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * الملف غير الصورة وغير PDF لا يدخل. التنزيل الناقص والملف الفارغ يُتركان
  * حتى يكتمل. ما تاريخه قبل اليوم يُترك في المجلد. الصفحة التي يفشل رسمها لا تزيح أرقام الصفحات بعدها.
  * التكرار بالبصمة والمسار. التاريخ والمبلغ ورقم الورقة يُقرآن بعد الأرشفة للتسمية.
- *
- * في وضع «المستندات فقط» تمرّ الصورة ببوابة آمنة ([ImportGate.safeToArchive]) قبل
- * الأرشفة: غير المستند تُترك في مصدرها (لا تُرفض ولا تُخفي)، والشك يُحسم بالنص
- * (OCR محلي)، والفشل في الفحص يُبقي الملف — لا يضيع مستند صحيح أبدًا.
  */
 class FileScannerWorker(context: Context, params: WorkerParameters)
     : CoroutineWorker(context, params) {
-
-    /** إعداد «استيراد المستندات فقط» — يُقرأ مع كل فحص. */
-    private var documentsOnlyFilter = true
-
-    /** حصية قراءة نص صور «غير مستند» في الفحص الواحد حتى لا يتباطأ السير. */
-    private var gateOcrBudget = 0
 
     override suspend fun doWork(): Result {
         if (!RUNNING.compareAndSet(false, true)) {
@@ -81,55 +70,33 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
             Log.i(TAG, "الاستيراد التلقائي معطّل — يُتخطى الفحص")
             return Result.success()
         }
-        documentsOnlyFilter = prefs.documentsOnly.first()
-        gateOcrBudget = MAX_GATE_OCR_PER_SCAN
         val folderUri = prefs.importFolderUri.first()?.takeIf { it.isNotBlank() }
         val businessDocsUri = prefs.whatsappBusinessDocumentsTreeUri.first()?.takeIf { it.isNotBlank() }
 
         return try {
             val repository = ArchiveRepository(applicationContext)
-            // نافذة الفحص تمتد إلى آخر فحص ناجح (بسقف 3 أيام): ما وصل بعد آخر فحص
-            // وقبل منتصف الليل كان يسقط لأن البدء «اليوم بيومه» يتخطّاه إلى الأبد.
-            val scanFrom = ImportRules.scanWindowStart(
-                FileUtils.startOfToday(),
-                prefs.lastScanAt.first(),
-            )
+            keepGateText = prefs.aiOcrEnabled.first()
             val existingPaths = ImportRules.normalizeExistingPaths(repository.findAllOriginalPaths())
             val done = repository.processedSourcePaths().toMutableSet()
-            var count = scanWhatsappBusiness(repository, existingPaths, done, scanFrom)
-            // المستندات قبل مجلد الصور: ملف PDF الذي وصل اليوم لا ينتظر عشرات آلاف الصور القديمة.
-            var permissionLost = false
-            if (businessDocsUri != null) {
-                if (hasTreePermission(Uri.parse(businessDocsUri))) {
-                    count += scanInbox(
-                        Uri.parse(businessDocsUri),
-                        repository,
-                        existingPaths,
-                        done,
-                        SourceApp.WHATSAPP_BUSINESS,
-                        scanFrom,
-                    )
-                } else {
-                    // شجرة وثائق واتساب أعمال قيمة قديمة بلا زر في الإعدادات، وملفاتها (صورها
-                    // وPDFها) تصل أصلًا عبر استعلام MediaStore — تُزالت القيمة الميتة حتى
-                    // لا يبقى تحذير لا يُعالج من الواجهة.
-                    prefs.setWhatsappBusinessDocumentsTreeUri(null)
-                    Log.i(TAG, "أُزيلت شجرة واتساب أعمال القديمة (تغطيها قاعدة MediaStore)")
-                }
+            var count = scanWhatsappBusiness(repository, existingPaths, done)
+            // ملف اليومية أولًا: فحصه سريع (مجلد واحد)، أما مجلد مستندات واتساب فيمرّ على آلاف
+            // الملفات القديمة في كل دورة وقد يستغرق دقائق.
+            if (OneDriveAuth.isSignedIn(applicationContext)) {
+                count += scanOneDriveJournal(prefs.oneDrivePath.first(), repository, existingPaths, done)
+            } else if (folderUri != null) {
+                count += scanDailyJournal(Uri.parse(folderUri), repository, existingPaths, done)
             }
-            if (folderUri != null) {
-                if (hasTreePermission(Uri.parse(folderUri))) {
-                    count += scanInbox(Uri.parse(folderUri), repository, existingPaths, done, SourceApp.INBOX, scanFrom)
-                } else {
-                    permissionLost = true
-                    Log.w(TAG, "صلاحية مجلد الإدخال منتهية — يُتخطى الفحص")
-                }
+            // المستندات قبل مجلد الصور: ملف PDF الذي وصل اليوم لا ينتظر عشرات آلاف الصور القديمة.
+            if (businessDocsUri != null) {
+                count += scanInbox(
+                    Uri.parse(businessDocsUri),
+                    repository,
+                    existingPaths,
+                    done,
+                    SourceApp.WHATSAPP_BUSINESS,
+                )
             }
             prefs.setLastScanAt(System.currentTimeMillis())
-            // تحذير الواجهة: يبقى حتى تُعاد منح الصلاحية، ويُرفع حين ينجح الفحص كله.
-            prefs.setScanWarning(
-                if (permissionLost) "صلاحية مجلد الإدخال منتهية — أعد اختيار المجلد من الإعدادات" else null
-            )
             if (count > 0) {
                 com.alarsheef.archive.work.AiAnalysisScheduler.start(applicationContext)
             }
@@ -142,10 +109,6 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
             Result.retry()
         } catch (e: SecurityException) {
             Log.w(TAG, "لا صلاحية لمجلد الإدخال: ${e.message}")
-            runCatching {
-                SettingsPreferences(applicationContext)
-                    .setScanWarning("صلاحية مجلد الإدخال منتهية — أعد اختيار المجلد من الإعدادات")
-            }
             Result.success()
         } catch (e: Throwable) {
             Log.e(TAG, "خطأ غير متوقع في الفحص", e)
@@ -153,61 +116,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         }
     }
 
-    /** هل ما زالت منحة SAF الدائمة (للقراءة) لهذه الشجرة سارية؟ تُفقد بعد إزالة التطبيق. */
-    private fun hasTreePermission(treeUri: Uri): Boolean =
-        applicationContext.contentResolver.persistedUriPermissions.any {
-            it.uri == treeUri && it.isReadPermission
-        }
-
-    /**
-     * بوابة «المستندات فقط» قبل الأرشفة — على صور الفحص الآلي فقط (PDF لا تمرّ هنا،
-     * والاستيراد اليدوي اختيار صريح لا يُفحص). شكل الصورة أولًا (بلا OCR وبلا شبكة):
-     * إن لم يكن شكله مستندًا يُحسم النص بقراءة محلي واحدة، وأي تعذّر يُبقي الملف.
-     *
-     * @return true يُؤرشف، false يُترك في المصدر (يُعلَّم معالَجًا حتى لا يُعاد كل فحص).
-     */
-    private suspend fun passesContentGate(file: File, displayName: String): Boolean {
-        if (!documentsOnlyFilter) return true
-        val shape: DocumentShape? = try {
-            SmartClassifier.documentShape(file, 0)
-        } catch (c: CancellationException) {
-            throw c
-        } catch (t: Throwable) {
-            Log.w(TAG, "تعذر فحص شكل $displayName: ${t.message}")
-            null
-        }
-        if (shape != DocumentShape.NOT_DOCUMENT) {
-            Log.i(TAG, "بوابة المستندات: يُؤرشف (شكل=$shape): $displayName")
-            return true
-        }
-        if (gateOcrBudget <= 0) {
-            Log.i(TAG, "بوابة المستندات: انتهى حد فحص النص — يُؤرشف احتياطًا: $displayName")
-            return true
-        }
-        gateOcrBudget--
-        val hasText: Boolean? = if (!OcrEngine.isAvailable(applicationContext)) {
-            null
-        } else try {
-            val text = OcrEngine.recognizeFile(applicationContext, file)
-            // null من المحرك = أقل من 3 أحرف مقروءة من كل المحركات = «لا نص» مؤكد.
-            text != null && text.trim().length >= MIN_GATE_TEXT_CHARS
-        } catch (c: CancellationException) {
-            throw c
-        } catch (t: Throwable) {
-            Log.w(TAG, "تعذر فحص نص $displayName: ${t.message}")
-            null
-        }
-        val keep = ImportGate.safeToArchive(shape, hasText)
-        Log.i(
-            TAG,
-            if (keep) {
-                "بوابة المستندات: يُؤرشف (شكل=$shape، نص=$hasText): $displayName"
-            } else {
-                "بوابة المستندات: شكل غير مستند بلا نص — يُترك في المصدر: $displayName"
-            },
-        )
-        return keep
-    }
+    private var keepGateText = false
 
     private suspend fun scanInbox(
         treeUri: Uri,
@@ -215,11 +124,141 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         existingPaths: MutableSet<String>,
         done: MutableSet<String>,
         sourceApp: SourceApp,
-        scanFrom: Long,
     ): Int {
         val root = DocumentFile.fromTreeUri(applicationContext, treeUri) ?: return 0
         if (!root.isDirectory) return 0
-        return visit(root, repository, existingPaths, done, scanFrom, sourceApp, 0)
+        return visit(root, repository, existingPaths, done, FileUtils.startOfToday(), sourceApp, 0)
+    }
+
+    /**
+     * مجلد الإدخال = جذر أرشيف OneDrive. يدخل مجلد اليوم (`dd-MM-yyyy`) أينما كان تحت الجذر
+     * ويستورد منه ملف «اليوميه العامة» وحده، مرة واحدة. تاريخ الأرشفة تاريخ المجلد لا وقت الرفع.
+     */
+    private suspend fun scanDailyJournal(
+        treeUri: Uri,
+        repository: ArchiveRepository,
+        existingPaths: MutableSet<String>,
+        done: MutableSet<String>,
+    ): Int {
+        val root = DocumentFile.fromTreeUri(applicationContext, treeUri) ?: return 0
+        if (!root.isDirectory) return 0
+        val candidates = ImportRules.dailyFolderCandidates(System.currentTimeMillis())
+        val folders = findDailyFolders(root, candidates)
+        if (folders.isEmpty()) {
+            Log.i(TAG, "لا مجلد لليوم بعد (${candidates.joinToString { it.name }})")
+            return 0
+        }
+        var imported = 0
+        for ((folder, day) in folders) {
+            currentCoroutineContext().ensureActive()
+            val doc = folder.listFiles().firstOrNull { f ->
+                val n = f.name.orEmpty()
+                f.isFile && ImportRules.isDailyFileName(n) &&
+                    ImportRules.inboxFileKind(n, 1L).let {
+                        it == ImportRules.InboxFileKind.PDF || it == ImportRules.InboxFileKind.IMAGE
+                    }
+            } ?: continue
+            val name = doc.name.orEmpty()
+            val identity = doc.uri.toString()
+            if (identity in done || identity in existingPaths) continue
+            val kind = ImportRules.inboxFileKind(name, doc.length().takeIf { it > 0L } ?: 1L)
+            imported += when (kind) {
+                ImportRules.InboxFileKind.PDF ->
+                    importPdfAsIs(
+                        { copyTo(doc, it) != null }, doc.lastModified(),
+                        name, identity, repository, existingPaths, done, SourceApp.INBOX, day.noonMillis,
+                    )
+                ImportRules.InboxFileKind.IMAGE ->
+                    importImage(doc, name, identity, repository, existingPaths, done, SourceApp.INBOX, day.noonMillis)
+                else -> 0
+            }
+        }
+        return imported
+    }
+
+    /**
+     * الحساب مربوط بـ OneDrive: يبحث عن مجلد اليوم تحت [pathTemplate] (و{year} سنة المجلد)
+     * ويستورد «اليوميه العامة» مرة واحدة. فشل الشبكة لا يوقف بقية الفحص، ويُعاد في الدورة التالية.
+     */
+    private suspend fun scanOneDriveJournal(
+        pathTemplate: String,
+        repository: ArchiveRepository,
+        existingPaths: MutableSet<String>,
+        done: MutableSet<String>,
+    ): Int {
+        val client = OneDriveClient { OneDriveAuth.accessToken(applicationContext) }
+        var imported = 0
+        try {
+            for (day in ImportRules.dailyFolderCandidates(System.currentTimeMillis())) {
+                currentCoroutineContext().ensureActive()
+                val year = day.name.takeLast(4).toInt()
+                val base = pathTemplate.replace("{year}", year.toString())
+                val folder = client.findFolder(base, day.name, year)
+                if (folder == null) {
+                    Log.i(TAG, "OneDrive: لا مجلد ${day.name} بعد تحت $base")
+                    continue
+                }
+                val file = client.children(folder.id).firstOrNull {
+                    !it.isFolder && ImportRules.isDailyFileName(it.name) && FileUtils.isPdf(it.name)
+                }
+                if (file == null) {
+                    Log.i(TAG, "OneDrive: «${ImportRules.DAILY_FILE_NAME}» غير موجود في ${day.name} بعد")
+                    continue
+                }
+                Log.i(TAG, "OneDrive: وُجد الملف ${file.name} في ${day.name}")
+                val identity = "onedrive:${file.id}"
+                if (identity in done || identity in existingPaths) {
+                    Log.i(TAG, "OneDrive: ${file.name} في ${day.name} مستورد من قبل")
+                    continue
+                }
+                imported += importPdfAsIs(
+                    { client.downloadTo(file.id, it) }, day.noonMillis,
+                    file.name, identity, repository, existingPaths, done, SourceApp.INBOX, day.noonMillis,
+                )
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "OneDrive: تعذّر القراءة الآن (${e.message}) — يُعاد لاحقًا")
+        }
+        return imported
+    }
+
+    /**
+     * بحث بعرض المستويات عن مجلدات اليوم تحت [root]، بترتيب أولوية [candidates].
+     * يُتجاوز كل مجلد اسمه سنة غير سنة اليوم، فلا يتغيّر شيء مع سنة جديدة. السقف يحمي من
+     * شجرة كبيرة في السحابة.
+     */
+    private suspend fun findDailyFolders(
+        root: DocumentFile,
+        candidates: List<ImportRules.DailyFolder>,
+    ): List<Pair<DocumentFile, ImportRules.DailyFolder>> {
+        val years = candidates.map { it.name.takeLast(4).toInt() }
+        val found = HashMap<String, DocumentFile>()
+        var level = listOf(root)
+        var listings = 0
+        var depth = 0
+        while (level.isNotEmpty() && depth <= MAX_DAILY_SEARCH_DEPTH && listings < MAX_DAILY_SEARCH_LISTINGS) {
+            val next = ArrayList<DocumentFile>()
+            for (folder in level) {
+                if (listings >= MAX_DAILY_SEARCH_LISTINGS) break
+                currentCoroutineContext().ensureActive()
+                listings++
+                for (child in folder.listFiles()) {
+                    if (!child.isDirectory) continue
+                    val childName = child.name.orEmpty()
+                    if (candidates.any { it.name == childName }) {
+                        found.putIfAbsent(childName, child)
+                    } else if (years.any { ImportRules.shouldVisitDailySearchFolder(childName, it) }) {
+                        next.add(child)
+                    }
+                }
+            }
+            if (candidates.all { it.name in found }) break
+            // ما يحمل السنة في اسمه (2026، «اكتوبر 2026») أولًا.
+            level = next.sortedBy { f -> if (Regex("20\\d{2}").containsMatchIn(f.name.orEmpty())) 0 else 1 }
+            depth++
+        }
+        Log.i(TAG, "بحث مجلد اليوم: $listings قائمة، وُجد ${found.size}")
+        return candidates.mapNotNull { c -> found[c.name]?.let { it to c } }
     }
 
     private suspend fun visit(
@@ -227,7 +266,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         repository: ArchiveRepository,
         existingPaths: MutableSet<String>,
         done: MutableSet<String>,
-        scanFrom: Long,
+        startOfToday: Long,
         sourceApp: SourceApp,
         depth: Int,
     ): Int {
@@ -242,7 +281,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                 ) {
                     continue
                 }
-                count += visit(doc, repository, existingPaths, done, scanFrom, sourceApp, depth + 1)
+                count += visit(doc, repository, existingPaths, done, startOfToday, sourceApp, depth + 1)
                 continue
             }
             if (!doc.isFile) continue
@@ -257,7 +296,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                 ImportRules.inboxFileKind(name, reported)
             }
             if ((kind == ImportRules.InboxFileKind.IMAGE || kind == ImportRules.InboxFileKind.PDF) &&
-                ImportRules.isBeforeToday(doc.lastModified(), scanFrom)
+                ImportRules.isBeforeToday(doc.lastModified(), startOfToday)
             ) {
                 Log.i(TAG, "قبل اليوم، يُترك: $name")
                 continue
@@ -289,6 +328,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         existingPaths: MutableSet<String>,
         done: MutableSet<String>,
         sourceApp: SourceApp,
+        dateOverride: Long? = null,
     ): Int {
         val temp = File(
             applicationContext.cacheDir,
@@ -300,18 +340,15 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                 Log.i(TAG, "يُترك حتى يكتمل: $name")
                 return 0
             }
-            if (!passesContentGate(temp, name)) {
-                repository.markSourceProcessed(identity)
-                done.add(identity)
-                return 0
-            }
+            val text = readText(listOf(temp))
             return when (
                 importOne(
                     repository = repository,
                     file = temp,
                     identity = identity,
-                    originalDate = doc.lastModified(),
+                    originalDate = dateOverride ?: doc.lastModified(),
                     originalName = name,
+                    ocrText = text,
                     existingPaths = existingPaths,
                     sourceApp = sourceApp,
                 )
@@ -340,6 +377,69 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         }
     }
 
+    /**
+     * ملف PDF يُؤرشف كما هو (نفس البايتات، بامتداد .pdf) دون تحويله إلى صور.
+     * يُعرض بصفحاته عند الفتح. لا OCR ولا تحليل ذكي له؛ اسمه المرجع الوحيد.
+     */
+    private suspend fun importPdfAsIs(
+        fetch: suspend (File) -> Boolean,
+        fallbackDate: Long,
+        name: String,
+        identity: String,
+        repository: ArchiveRepository,
+        existingPaths: MutableSet<String>,
+        done: MutableSet<String>,
+        sourceApp: SourceApp,
+        dateOverride: Long?,
+    ): Int {
+        val temp = File(applicationContext.cacheDir, ImportRules.tempFileName("pdf", name, System.nanoTime()))
+        try {
+            if (!fetch(temp)) {
+                Log.w(TAG, "تعذّر جلب الملف $name")
+                return 0
+            }
+            if (temp.length() == 0L) {
+                Log.i(TAG, "يُترك حتى يكتمل: $name")
+                return 0
+            }
+            return when (
+                importOne(
+                    repository = repository,
+                    file = temp,
+                    identity = identity,
+                    originalDate = dateOverride ?: fallbackDate,
+                    originalName = name,
+                    ocrText = null,
+                    existingPaths = existingPaths,
+                    sourceApp = sourceApp,
+                    preferredBaseName = name.substringBeforeLast('.'),
+                )
+            ) {
+                is ImportResult.Added -> {
+                    repository.markSourceProcessed(identity)
+                    done.add(identity)
+                    Log.i(TAG, "أُرشف PDF كما هو: $name")
+                    1
+                }
+                is ImportResult.Duplicate -> {
+                    repository.markSourceProcessed(identity)
+                    done.add(identity)
+                    Log.i(TAG, "PDF مكرر (بصمة مطابقة): $name")
+                    0
+                }
+                is ImportResult.Failed -> 0
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "رفض الوصول لـ $name: ${e.message}")
+            return 0
+        } catch (e: IOException) {
+            Log.w(TAG, "تعذر قراءة $name: ${e.message}")
+            return 0
+        } finally {
+            runCatching { temp.delete() }
+        }
+    }
+
     private suspend fun importPdf(
         doc: DocumentFile,
         name: String,
@@ -348,6 +448,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         existingPaths: MutableSet<String>,
         done: MutableSet<String>,
         sourceApp: SourceApp,
+        dateOverride: Long? = null,
     ): Int {
         val temp = File(
             applicationContext.cacheDir,
@@ -368,6 +469,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                 done.add(identity)
                 return 0
             }
+            val text = readText(pages.take(ContentGate.MAX_PDF_PAGES).map { it.file })
             var added = 0
             var failed = false
             for (page in pages) {
@@ -379,8 +481,9 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                         repository = repository,
                         file = page.file,
                         identity = pageIdentity,
-                        originalDate = doc.lastModified(),
+                        originalDate = dateOverride ?: doc.lastModified(),
                         originalName = ImportRules.pageDisplayName(name, page.pageNumber),
+                        ocrText = text,
                         existingPaths = existingPaths,
                         sourceApp = sourceApp,
                     )
@@ -408,26 +511,67 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         }
     }
 
-    /** المكرر يُعلَّم في الذاكرة حتى لا يُعاد داخل نفس السير. الحفظ الدائم للملف يتم بعد اكتمال السير. */
+    /**
+     * بوابة الصورة: الشكل والوجه ثم النص. تعيد حالة الاستيراد مع النص المقروء،
+     * أو null إن لم تكن مستندًا (صورة شخصية/عائلية أو لا نص فيها).
+     */
+    private suspend fun gateImage(file: File, name: String): Pair<ContentVerified, String?>? {
+        val hasFace = runCatching { FaceDetectionUtil.hasFace(file) }.getOrDefault(false)
+        val assessment = ImportGate.evaluate(file, hasFace, excludePersonalPhotos = true, documentsOnly = true, displayName = name)
+        if (assessment.decision == ImportGate.Decision.REJECT) return null
+        val outcome = if (keepGateText) {
+            runCatching {
+                ContentGate.evaluate(
+                    applicationContext, listOf(file), allowCloud = false,
+                    escalateWhenPoor = assessment.decision == ImportGate.Decision.STRONG,
+                )
+            }
+                .getOrDefault(ContentGate.Outcome.Unavailable)
+        } else {
+            ContentGate.Outcome.Unavailable
+        }
+        val (evidence, text) = when (outcome) {
+            is ContentGate.Outcome.Accepted -> ImportGate.TextEvidence.ACCEPTED to outcome.text
+            is ContentGate.Outcome.Ambiguous -> ImportGate.TextEvidence.PARTIAL to outcome.text
+            is ContentGate.Outcome.Rejected ->
+                (if (outcome.clear) ImportGate.TextEvidence.REJECTED_CLEAR else ImportGate.TextEvidence.REJECTED) to null
+            ContentGate.Outcome.NoText -> ImportGate.TextEvidence.NO_TEXT to null
+            ContentGate.Outcome.Unavailable -> ImportGate.TextEvidence.UNREADABLE to null
+        }
+        val status = ImportGate.finalStatus(assessment.decision, evidence, assessment.shape) ?: return null
+        return status to text
+    }
+
+    private suspend fun readText(files: List<File>): String? {
+        if (!keepGateText || files.isEmpty()) return null
+        return runCatching { ContentGate.readText(applicationContext, files) }.getOrNull()
+    }
+
+    /** المكرر يُعلَّم في الذاكرة حتى لا يُعاد داخل نفس السير. الحفظ الدائم للملف يتم بعد اكتمال السير. */
     private suspend fun importOne(
         repository: ArchiveRepository,
         file: File,
         identity: String,
         originalDate: Long,
         originalName: String,
+        ocrText: String?,
         existingPaths: MutableSet<String>,
         sourceApp: SourceApp,
+        verified: ContentVerified = ContentVerified.ACCEPTED,
+        preferredBaseName: String? = null,
     ): ImportResult {
         val result = repository.importFile(
+            preferredBaseName = preferredBaseName,
             sourceFile = file,
             sourceApp = sourceApp,
             deleteSourceAfterImport = true,
             countDuplicate = false,
             originalPath = identity,
             originalDate = originalDate,
-            contentVerified = ContentVerified.ACCEPTED,
+            contentVerified = verified,
             namePrefix = "مستند",
             originalName = originalName,
+            ocrText = ocrText,
         )
         when (result) {
             is ImportResult.Added, is ImportResult.Duplicate -> existingPaths.add(identity)
@@ -444,23 +588,23 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         repository: ArchiveRepository,
         existingPaths: MutableSet<String>,
         done: MutableSet<String>,
-        scanFrom: Long,
     ): Int {
         if (!PermissionUtils.hasMediaPermission(applicationContext)) {
             Log.i(TAG, "لا صلاحية قراءة الصور — واتساب أعمال لا يُفحص")
             return 0
         }
+        val start = FileUtils.startOfToday()
         var count = 0
         count += queryBusiness(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            scanFrom,
+            start,
             repository,
             existingPaths,
             done,
         )
         count += queryBusiness(
             MediaStore.Files.getContentUri("external"),
-            scanFrom,
+            start,
             repository,
             existingPaths,
             done,
@@ -478,7 +622,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
 
     private suspend fun queryBusiness(
         collection: Uri,
-        scanFrom: Long,
+        startOfToday: Long,
         repository: ArchiveRepository,
         existingPaths: MutableSet<String>,
         done: MutableSet<String>,
@@ -501,7 +645,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                     collection,
                     projection,
                     "${MediaStore.MediaColumns.DATE_ADDED} >= ?",
-                    arrayOf((scanFrom / 1000L).toString()),
+                    arrayOf((startOfToday / 1000L).toString()),
                     null,
                 )
             } catch (e: Exception) {
@@ -520,7 +664,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                         val relative = c.getString(pathCol) ?: continue
                         val added = c.getLong(addedCol)
                         val size = c.getLong(sizeCol)
-                        if (!ImportRules.isBusinessArrival(relative, name, size, added, scanFrom)) continue
+                        if (!ImportRules.isBusinessArrival(relative, name, size, added, startOfToday)) continue
                         val identity = ImportRules.originalPathOf(relative, name)
                         val pdf = ImportRules.inboxFileKind(name, size) == ImportRules.InboxFileKind.PDF
                         if (pdf) {
@@ -563,9 +707,12 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         try {
             copyUri(hit.uri, temp) ?: return 0
             if (temp.length() == 0L) return 0
-            if (!passesContentGate(temp, hit.name)) {
+            // واتساب أعمال يصله الشخصي والعائلي أيضًا: الصورة تمر على البوابة، وغير المستند لا يدخل.
+            val gated = gateImage(temp, hit.name)
+            if (gated == null) {
                 repository.markSourceProcessed(hit.identity)
                 done.add(hit.identity)
+                Log.i(TAG, "غير مستند — لم تُؤرشف: ${hit.name}")
                 return 0
             }
             return when (
@@ -575,8 +722,10 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                     identity = hit.identity,
                     originalDate = hit.arrivedAt,
                     originalName = hit.name,
+                    ocrText = gated.second,
                     existingPaths = existingPaths,
                     sourceApp = SourceApp.WHATSAPP_BUSINESS,
+                    verified = gated.first,
                 )
             ) {
                 is ImportResult.Added -> {
@@ -619,6 +768,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                 done.add(hit.identity)
                 return 0
             }
+            val text = readText(pages.take(ContentGate.MAX_PDF_PAGES).map { it.file })
             var added = 0
             var failed = false
             for (page in pages) {
@@ -632,6 +782,7 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
                         identity = pageIdentity,
                         originalDate = hit.arrivedAt,
                         originalName = ImportRules.pageDisplayName(hit.name, page.pageNumber),
+                        ocrText = text,
                         existingPaths = existingPaths,
                         sourceApp = SourceApp.WHATSAPP_BUSINESS,
                     )
@@ -677,13 +828,9 @@ class FileScannerWorker(context: Context, params: WorkerParameters)
         const val UNIQUE_WORK_NAME = "daily_archive_scan"
         const val ONE_TIME_WORK_NAME = "manual_archive_scan"
         private const val MAX_DEPTH = 4
+        private const val MAX_DAILY_SEARCH_DEPTH = 5
+        private const val MAX_DAILY_SEARCH_LISTINGS = 80
         private const val TAG = "FileScannerWorker"
         private val RUNNING = AtomicBoolean(false)
-
-        /** أدنى نص يثبت أن صورة «شكلها غير مستند» ورقة فعلًا (يحسم ضجيج القراءة). */
-        private const val MIN_GATE_TEXT_CHARS = 12
-
-        /** سقف صور «غير مستند» يُفحص نصها في الفحص الواحد؛ ما زاد يُؤرشف احتياطًا. */
-        private const val MAX_GATE_OCR_PER_SCAN = 50
     }
 }

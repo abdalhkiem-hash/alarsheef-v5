@@ -31,7 +31,10 @@ import com.alarsheef.archive.work.AiAnalysisScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.remember
+import com.alarsheef.archive.ai.GeminiHealth
 import com.alarsheef.archive.ai.GeminiRepository
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 
 /**
  * لوحة "الذكاء الاصطناعي" في القائمة الجانبية:
@@ -52,12 +55,13 @@ fun AiPanelContent(
     val pending by repository.observePendingAiCount().collectAsStateWithLifecycle(initialValue = 0)
     val groups by repository.observeFaceGroupRows().collectAsStateWithLifecycle(initialValue = emptyList())
     val cloudEnabled by prefs.geminiCloudEnabled.collectAsStateWithLifecycle(initialValue = true)
-    val usePro by prefs.geminiUsePro.collectAsStateWithLifecycle(initialValue = false)
     val quota by prefs.geminiQuota.collectAsStateWithLifecycle(
         initialValue = com.alarsheef.archive.settings.GeminiQuota(0, GeminiRepository.DAILY_LIMIT)
     )
     val ocrAvailable = remember { OcrEngine.isAvailable(context) }
     val keyConfigured = remember { GeminiRepository.isConfigured() }
+    var healthReport by remember { mutableStateOf<GeminiHealth.Report?>(null) }
+    var checking by remember { mutableStateOf(false) }
 
     Column(Modifier.padding(20.dp).verticalScroll(rememberScrollState())) {
         PanelTitle("الذكاء الاصطناعي")
@@ -91,12 +95,10 @@ fun AiPanelContent(
         }
 
         if (cloudEnabled) {
-            SettingRow("استخدام نموذج ${GeminiRepository.MODEL_PRO} بدل ${GeminiRepository.MODEL_FLASH} الأرخص", usePro) {
-                scope.launch { prefs.setGeminiUsePro(it) }
-            }
+            NoteSmall("النموذج المستخدم: ${GeminiRepository.model()}", Modifier.padding(top = 4.dp))
             Text(
                 if (keyConfigured)
-                    "المفتاح مضبوط ✓ (يُقرأ من local.properties وقت البناء)"
+                    "المفتاح مضبوط (يُقرأ من local.properties وقت البناء). اضغط «فحص الاتصال» للتأكد من صلاحيته."
                 else
                     "المفتاح غير مضبوط — أنشئه من aistudio.google.com/apikey وضعه في local.properties باسم GEMINI_API_KEY ثم أعد البناء.",
                 style = MaterialTheme.typography.bodySmall,
@@ -105,7 +107,56 @@ fun AiPanelContent(
                 modifier = Modifier.padding(top = 6.dp)
             )
             quota.let { q ->
-                NoteSmall("استهلاك اليوم: ${q.used} من ${q.limit} استدعاء (يصفَّر كل يوم)", Modifier.padding(top = 4.dp))
+                NoteSmall("حُلِّل اليوم: ${q.used} (الحد الفعلي يحدده Google لكل نموذج)", Modifier.padding(top = 4.dp))
+            }
+            BtnOutline(
+                if (checking) "جارٍ الفحص…" else "فحص الاتصال بـ Gemini",
+                onClick = {
+                    if (!checking) {
+                        checking = true
+                        scope.launch {
+                            healthReport = GeminiHealth.check()
+                            checking = false
+                        }
+                    }
+                },
+                modifier = Modifier.padding(top = 10.dp)
+            )
+            healthReport?.let { report ->
+                if (!report.keyConfigured) {
+                    Text(
+                        GeminiHealth.message(GeminiHealth.Status.KEY_MISSING),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
+                report.results.forEach { r ->
+                    val ok = GeminiHealth.isOk(r.status)
+                    val seconds = String.format(java.util.Locale.ROOT, "%.1f", r.millis / 1000.0)
+                    Text(
+                        "${r.model}: ${GeminiHealth.message(r.status)}" + if (ok) " ($seconds ث)" else r.until?.let {
+                            " — يُعاد " + java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT).format(java.util.Date(it))
+                        } ?: r.httpCode?.let { " [HTTP $it]" }.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (ok) TealBright else MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+            }
+            val missingRefs by repository.observeMissingReferenceCount().collectAsStateWithLifecycle(initialValue = 0)
+            if (missingRefs > 0) {
+                BtnOutline(
+                    "استخراج رقم المرجع للمستندات القديمة ($missingRefs)",
+                    onClick = {
+                        com.alarsheef.archive.work.ReferenceBackfillWorker.start(context)
+                        android.widget.Toast.makeText(
+                            context, "بدأ الاستخراج في الخلفية ضمن حصتك اليومية", android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    modifier = Modifier.padding(top = 10.dp)
+                )
+                NoteSmall("يعالج ما تسمح به حصة Google اليومية (نداء لكل مستند) ويكمل في اليوم التالي بالزر نفسه.")
             }
             Text(
                 "تُستدعى السحابة للصور الغامضة أو الثقة المنخفضة والمستندات فقط، " +

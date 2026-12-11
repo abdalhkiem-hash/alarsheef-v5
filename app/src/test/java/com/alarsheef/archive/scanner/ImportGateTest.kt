@@ -117,6 +117,16 @@ class ImportGateTest {
         )
     }
 
+
+    @Test
+    fun clearRejection_neverImports_evenForDocumentShape() {
+        for (decision in Decision.values()) {
+            assertNull(
+                decision.name,
+                ImportGate.finalStatus(decision, TextEvidence.REJECTED_CLEAR, DocumentShape.DOCUMENT)
+            )
+        }
+    }
     @Test
     fun insufficientTextWithFaceOrWeakShape_staysOut() {
         assertNull(ImportGate.finalStatus(Decision.FACE_STRONG, TextEvidence.REJECTED, DocumentShape.DOCUMENT))
@@ -226,40 +236,5 @@ class ImportGateTest {
         assertFalse(
             ImportGate.isNoTextReply("إشعار: لا يوجد نص إضافي على ظهر هذه الفاتورة. المبلغ الإجمالي 345.00 ريال")
         )
-    }
-
-    // ---------- البوابة الآمنة (المستندات فقط): لا يضيع مستند صحيح أبدًا ----------
-
-    /** هل تُؤرشف الصورة (تبقى في المصدر إذا كانت false — لا رفض ولا إخفاء). */
-    private fun archives(shape: DocumentShape?, hasText: Boolean?) =
-        ImportGate.safeToArchive(shape, hasText)
-
-    @Test
-    fun safeToArchive_anyDocumentShape_isKept_evenWithoutText() {
-        for (shape in listOf(DocumentShape.DOCUMENT, DocumentShape.SCREENSHOT, DocumentShape.PLAUSIBLE)) {
-            for (text in listOf(true, false, null)) {
-                assertTrue("$shape + نص=$text ضاع من الأرشيف", archives(shape, text))
-            }
-        }
-    }
-
-    @Test
-    fun safeToArchive_notDocument_withConfirmedNoText_isLeftInSource() {
-        assertFalse(archives(DocumentShape.NOT_DOCUMENT, false))
-    }
-
-    @Test
-    fun safeToArchive_notDocument_shapeButTextFound_isKept() {
-        // صورة شخصية تُصوّر فيها ورقة مثلاً: النص ينقذها (لا نحرم مستندًا)
-        assertTrue(archives(DocumentShape.NOT_DOCUMENT, true))
-    }
-
-    @Test
-    fun safeToArchive_unreadableFailsOpen_keepsFile() {
-        // تعذّر القراءة (لا OCR / خطأ فك) لا يُسقط شيئًا — لا نص قاطع
-        assertTrue(archives(DocumentShape.NOT_DOCUMENT, null))
-        assertTrue(archives(null, false))
-        assertTrue(archives(null, true))
-        assertTrue(archives(null, null))
     }
 }

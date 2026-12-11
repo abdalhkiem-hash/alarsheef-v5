@@ -27,6 +27,13 @@ interface ArchivedImageDao {
     @Query("SELECT originalPath FROM archived_images WHERE originalPath IS NOT NULL")
     suspend fun findAllOriginalPaths(): List<String>
 
+    /** ما دخله مجلد الإدخال بتاريخ ملف أقدم من اليوم. أرشيف المصادر الأخرى لا يُمس. */
+    @Query(
+        "SELECT * FROM archived_images WHERE sourceApp = 'INBOX' " +
+            "AND capturedAt > 0 AND capturedAt < :startOfToday"
+    )
+    suspend fun inboxCapturedBefore(startOfToday: Long): List<ArchivedImage>
+
     /**
      * يملأ مسار الملف الأصلي على سجل موجود لو كان فارغًا (عند اكتشاف تكرار بالبصمة).
      * يمنع إعادة فحص نفس الملف في كل يوم — بدون هذا يبقى originalPath = null للأبد
@@ -83,7 +90,8 @@ interface ArchivedImageDao {
               OR id IN (SELECT imageId FROM ai_cloud_meta
                         WHERE description LIKE '%' || :query || '%'
                            OR vendor LIKE '%' || :query || '%'
-                           OR details LIKE '%' || :query || '%')
+                           OR details LIKE '%' || :query || '%'
+                           OR reference LIKE '%' || :query || '%')
               OR id IN (
                   SELECT imageId FROM face_group_members
                   WHERE groupKey IN (SELECT groupKey FROM face_groups
@@ -169,7 +177,8 @@ interface ArchivedImageDao {
         """SELECT * FROM archived_images
            WHERE aiAnalyzedAt IS NOT NULL AND nameLocked = 0 AND contentVerified NOT IN (2, 3)
              AND importedAt >= :sinceMillis
-             AND fileName GLOB '*_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9]*'
+             AND (fileName GLOB '*_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9]*'
+                  OR fileName GLOB '*_[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*')
              AND id NOT IN (SELECT imageId FROM ai_cloud_meta)
              AND (contentVerified = 1
                   OR id IN (SELECT imageId FROM image_labels WHERE label = 'مستند / ملف نصي'))
@@ -177,7 +186,19 @@ interface ArchivedImageDao {
     )
     suspend fun getSmartNameCandidates(sinceMillis: Long, limit: Int): List<ArchivedImage>
 
-    @Query("SELECT * FROM archived_images WHERE contentVerified IN (2, 3) ORDER BY importedAt DESC")
+    /** أسماء ذكية بناها التطبيق من النص المحلي (بلا رد سحابي): تُعاد بناؤها مرة بعد إصلاح القارئ. */
+    @Query(
+        """SELECT archived_images.* FROM archived_images
+           INNER JOIN ocr_texts ON ocr_texts.imageId = archived_images.id
+           WHERE archived_images.nameLocked = 0
+             AND archived_images.fileName GLOB '*_[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+             AND archived_images.id NOT IN (SELECT imageId FROM ai_cloud_meta)
+             AND length(trim(ocr_texts.text)) > 0
+           ORDER BY archived_images.id ASC"""
+    )
+    suspend fun smartNamedFromLocalText(): List<ArchivedImage>
+
+    @Query("SELECT * FROM archived_images WHERE contentVerified = 2 ORDER BY importedAt DESC")
     fun observePendingReviewImages(): Flow<List<ArchivedImage>>
 
     @Query("UPDATE archived_images SET aiAnalyzedAt = :time WHERE id = :id")

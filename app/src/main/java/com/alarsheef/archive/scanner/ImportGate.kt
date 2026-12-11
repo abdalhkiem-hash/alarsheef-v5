@@ -60,6 +60,8 @@ object ImportGate {
         ACCEPTED,
         /** نص مقروء بلا أي دلائل مستندية. */
         REJECTED,
+        /** نص طويل بلا أي دلائل (مرساة أو كلمة مالية أو مبلغ أو مرجع): ليس مستندًا، يُرفض نهائيًا. */
+        REJECTED_CLEAR,
     }
 
     /**
@@ -114,6 +116,8 @@ object ImportGate {
         shape: DocumentShape? = null,
     ): ContentVerified? {
         if (decision == Decision.REJECT) return null
+        // نص طويل بلا أي دليل مستندي: بطاقة تهنئة أو إعلان. لا يدخل الأرشيف ولا المراجعة.
+        if (evidence == TextEvidence.REJECTED_CLEAR) return null
         // وجه بلا نص قاطع: صورة عائلية أو هوية لم تُثبت. لا تدخل الأرشيف ولا المراجعة.
         if (hasFace(decision) && evidence != TextEvidence.ACCEPTED && evidence != TextEvidence.PARTIAL) {
             return null
@@ -134,25 +138,11 @@ object ImportGate {
                 } else {
                     null
                 }
+            TextEvidence.REJECTED_CLEAR,
             TextEvidence.NO_TEXT,
             TextEvidence.NOT_CHECKED -> null
         }
     }
-
-    /**
-     * بوابة «المستندات فقط» الآمنة للفحص الآلي — تُطبَّق قبل الأرشفة على الصور
-     * (PDF مستند بتعريفه، والاستيراد اليدوي اختيار صريح لا يُفحص).
-     *
-     * المطلب: لا تُخفي مستندًا صحيحًا أبدًا. تُترك الصورة في مصدرها (ولا تُرفض ولا
-     * تُخفي «للمراجعة») فقط حين يُثبت معًا أن شكلها ليس مستندًا وأن القراءة وجدتها
-     * بلا نص. أي تعذّر في أي فحص (فك الصورة، OCR غير متاح، خطأ) يُبقي الملف —
-     * الفشل يفتح الباب لا يغلقه.
-     *
-     * @param shape شكل الصورة، أو null إذا تعذّر فكها → تُؤرشف (احتياط).
-     * @param hasText true = نص كافٍ، false = تأكيد «لا نص»، null = تعذّرت القراءة.
-     */
-    fun safeToArchive(shape: DocumentShape?, hasText: Boolean?): Boolean =
-        !(shape == DocumentShape.NOT_DOCUMENT && hasText == false)
 
     private fun hasFace(decision: Decision): Boolean =
         decision == Decision.FACE_STRONG || decision == Decision.FACE_WEAK

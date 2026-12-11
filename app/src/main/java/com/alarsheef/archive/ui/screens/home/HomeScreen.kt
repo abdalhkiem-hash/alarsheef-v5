@@ -50,6 +50,12 @@ import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.CreateNewFolder
+import androidx.compose.material.icons.filled.Delete
+import com.alarsheef.archive.ui.components.ArsheefDropdownMenu
+import com.alarsheef.archive.ui.components.ArsheefMenuItem
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -138,7 +144,6 @@ fun HomeScreen(
 
     val cloudPauseUntil by GeminiRepository.cloudPauseUntil.collectAsStateWithLifecycle()
     val cloudPaused = cloudPauseUntil > System.currentTimeMillis()
-    val scanWarning by settingsPrefs.scanWarning.collectAsStateWithLifecycle(initialValue = null)
 
     val years by remember { repository.observeYearRows() }.collectAsStateWithLifecycle(initialValue = emptyList())
     val latestYear = years.firstOrNull()?.year
@@ -224,7 +229,7 @@ fun HomeScreen(
                 year != null -> repository.byYearForExport(year)
                 else -> repository.allForExport()
             }
-            shareUris(images.map { repository.getShareUri(it) }, "image/*")
+            shareUris(images.map { repository.getShareUri(it) }, com.alarsheef.archive.util.ShareMime.of(images))
         }
     }
 
@@ -241,7 +246,7 @@ fun HomeScreen(
                     is PendingExport.All -> repository.allForExport()
                     is PendingExport.Year -> repository.byYearForExport(scopeFilter.year)
                 }
-                val result = porter.exportTo(uri, images)
+                val result = porter.exportTo(uri, images, withReadings = true)
                 snackbarHostState.showSnackbar(
                     when (result) {
                         is PorterResult.Success -> "تم تصدير ${result.count} ملف"
@@ -286,11 +291,15 @@ when (target) {
                           settingsPrefs.setImportFolderUri(uri.toString())
                           WorkScheduler.runOnce(context)
                       }
+                      "w4bDocs" -> {
+                          settingsPrefs.setWhatsappBusinessDocumentsTreeUri(uri.toString())
+                          WorkScheduler.runOnce(context)
+                      }
                       "backup" -> {
                           settingsPrefs.setBackupFolderUri(uri.toString())
                           // النسخ مفعّل وكان ينتظر مجلدًا: يُجدوَل ويُنفَّذ الآن بدل انتظار إعادة فتح التطبيق
                           if (settingsPrefs.backupEnabled.first()) {
-                              com.alarsheef.archive.work.BackupScheduler.schedule(context, settingsPrefs.backupFrequency.first())
+                              com.alarsheef.archive.work.BackupScheduler.schedule(context)
                               com.alarsheef.archive.work.BackupScheduler.runOnce(context)
                           }
                       }
@@ -351,6 +360,10 @@ when (target) {
                             onPickImportFolder = {
                                 pendingTreeTarget = "import"
                                 treeLauncher.launch(null)
+                            },
+                            onPickBusinessDocsFolder = {
+                                pendingTreeTarget = "w4bDocs"
+                                treeLauncher.launch(null)
                             }
                         )
                         DrawerPanel.BACKUP -> BackupPanelContent(
@@ -394,17 +407,10 @@ when (target) {
 
                 if (cloudPaused) {
                     Text(
-                        "التسمية السحابية متوقفة مؤقتًا",
+                        "التسمية السحابية متوقفة مؤقتًا — تعود " +
+                            java.text.SimpleDateFormat("HH:mm", java.util.Locale.ROOT).format(java.util.Date(cloudPauseUntil)),
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
                         color = Accent,
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                }
-                scanWarning?.let { warning ->
-                    Text(
-                        warning,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                        color = MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodyMedium
                     )
                 }
@@ -589,11 +595,11 @@ private fun YearRowCard(
                 IconButton(onClick = { menuOpen = true }) {
                     Icon(Icons.Filled.MoreVert, contentDescription = "خيارات", tint = TextMuted)
                 }
-                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    DropdownMenuItem(text = { Text("تصدير هذه السنة (ZIP)") }, onClick = { menuOpen = false; onExport() })
-                    DropdownMenuItem(text = { Text("مشاركة كل ملفات السنة") }, onClick = { menuOpen = false; onShare() })
-                    DropdownMenuItem(text = { Text("تسمية مخصصة") }, onClick = { menuOpen = false; onLabel() })
-                    DropdownMenuItem(text = { Text("حذف", color = MaterialTheme.colorScheme.error) }, onClick = { menuOpen = false; onDelete() })
+                ArsheefDropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    ArsheefMenuItem("تصدير هذه السنة (ZIP)", icon = Icons.Filled.Archive, onClick = { menuOpen = false; onExport() })
+                    ArsheefMenuItem("مشاركة كل ملفات السنة", icon = Icons.Filled.Share, onClick = { menuOpen = false; onShare() })
+                    ArsheefMenuItem("تسمية مخصصة", icon = Icons.Filled.Edit, onClick = { menuOpen = false; onLabel() })
+                    ArsheefMenuItem("حذف", icon = Icons.Filled.Delete, destructive = true, onClick = { menuOpen = false; onDelete() })
                 }
             }
         }

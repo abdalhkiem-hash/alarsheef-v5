@@ -2,6 +2,9 @@ package com.alarsheef.archive.porter
 
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import com.alarsheef.archive.ai.ClassifiedLabel
+import com.alarsheef.archive.ai.InvoiceInfo
 import com.alarsheef.archive.data.entities.ContentVerified
 import com.alarsheef.archive.data.entities.SourceApp
 import com.alarsheef.archive.testutil.IsolatedArchive
@@ -12,6 +15,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -160,6 +164,84 @@ class ArchivePorterRoundTripTest {
 
         assertEquals(1, target.db.archivedImageDao().getAllOnce().size)
         assertEquals(1, target.archivedFileCount())
+    }
+
+    @Test
+    fun readings_areRestored_onlyWhenRequested_andNeverOverwriteNewer() = runBlocking {
+        source.repository.importFile(source.source("a.jpg", "one"), SourceApp.GALLERY, ocrText = "نص محفوظ")
+        val image = source.db.archivedImageDao().getAllOnce().single()
+        source.repository.saveCloudMeta(image.id, "وصف", InvoiceInfo("جهة", null, "500", "YER", null, "7"), "m")
+        source.repository.saveLabels(image.id, listOf(ClassifiedLabel("مستند / ملف نصي", 0.9f)))
+        source.repository.markAiAnalyzed(image.id)
+        val images = source.repository.allForExport()
+        val plain = File(source.root, "plain.zip")
+        val full = File(source.root, "full.zip")
+        ArchivePorter(source.context, source.repository).exportTo(Uri.fromFile(plain), images)
+        ArchivePorter(source.context, source.repository).exportTo(Uri.fromFile(full), images, withReadings = true)
+
+        // بلا قراءات: تبقى الصورة بحاجة إلى تحليل. ثم النسخة الكاملة تكمل الناقص دون تكرار الصورة
+        assertEquals(PorterResult.Success(1), importIntoTarget(plain))
+        val bare = target.db.archivedImageDao().getAllOnce().single()
+        assertTrue(target.repository.readingsOf(bare).isEmpty)
+        assertEquals(PorterResult.Success(0), importIntoTarget(full))
+        val row = target.db.archivedImageDao().getAllOnce().single()
+        val r = target.repository.readingsOf(row)
+        assertEquals("نص محفوظ", r.ocr!!.text)
+        assertEquals("500", r.cloud!!.amount)
+        assertEquals("مستند / ملف نصي", r.labels.single().label)
+        assertEquals(images.single().aiAnalyzedAt, row.aiAnalyzedAt)
+
+        // قراءة أحدث على الجهاز لا تُستبدل
+        target.repository.saveOcrText(row.id, "أحدث")
+        importIntoTarget(full)
+        assertEquals("أحدث", target.repository.ocrTextFor(row.id))
+        assertEquals(1, target.repository.readingsOf(row).labels.size)
+    }
+
+    @Test
+    fun restoredCompressedImage_keepsOriginalHash_soRescanIsDuplicate() = runBlocking {
+        val bitmap = android.graphics.Bitmap.createBitmap(900, 900, android.graphics.Bitmap.Config.ARGB_8888)
+        for (x in 0 until 900) for (y in 0 until 900) bitmap.setPixel(x, y, (x * 7919 xor y * 104729) or -0x1000000)
+        fun original(a: IsolatedArchive) = File(a.context.cacheDir, "p.png").apply {
+            outputStream().use { bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it) }
+        }
+        source.repository.importFile(original(source), SourceApp.GALLERY)
+        val zip = File(source.root, "backup.zip")
+        exportSourceTo(zip)
+
+        assertEquals(PorterResult.Success(1), importIntoTarget(zip))
+        assertEquals(PorterResult.Success(0), importIntoTarget(zip))
+        target.repository.importFile(original(target), SourceApp.GALLERY, countDuplicate = false)
+
+        assertEquals(1, target.db.archivedImageDao().getAllOnce().size)
+    }
+
+    /** استعادة نسخة حقيقية في أرشيف معزول: يُشغَّل بـ -e realZip مسار فقط. */
+    @Test
+    fun realBackup_restoresCompletely() = runBlocking {
+        val path = InstrumentationRegistry.getArguments().getString("realZip")
+        assumeTrue(path != null)
+        val zip = File(path!!)
+        val entries = ZipFile(zip).use { z ->
+            JSONArray(z.getInputStream(z.getEntry("metadata.json")).readBytes().toString(Charsets.UTF_8))
+        }.let { a -> (0 until a.length()).map { a.getJSONObject(it) } }
+
+        assertEquals(PorterResult.Success(entries.size), importIntoTarget(zip))
+
+        val rows = target.db.archivedImageDao().getAllOnce().associateBy { it.contentHash }
+        assertEquals(entries.size, rows.size)
+        for (e in entries) {
+            val row = rows.getValue(e.getString("contentHash"))
+            assertEquals(e.getString("fileName"), row.fileName)
+            assertTrue(File(row.storedPath).length() > 0)
+            val expected = ArchiveReadings.fromJson(e.optJSONObject("readings"), row.id)
+            val actual = target.repository.readingsOf(row)
+            assertEquals(expected?.ocr, actual.ocr)
+            assertEquals(expected?.cloud, actual.cloud)
+            assertEquals(expected?.labels.orEmpty().map { it.label to it.confidence }, actual.labels.map { it.label to it.confidence })
+            assertEquals(expected?.analyzedAt, actual.analyzedAt)
+        }
+        assertEquals(PorterResult.Success(0), importIntoTarget(zip))
     }
 
     @Test

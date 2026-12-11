@@ -37,6 +37,10 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.alarsheef.archive.data.repository.ArchiveRepository
 import com.alarsheef.archive.scanner.WorkScheduler
+import android.widget.Toast
+import com.alarsheef.archive.scanner.ImportRules
+import com.alarsheef.archive.onedrive.OneDriveAuth
+import com.alarsheef.archive.onedrive.OneDriveProtocol
 import com.alarsheef.archive.settings.SettingsPreferences
 import com.alarsheef.archive.ui.theme.GlassBorder
 import com.alarsheef.archive.ui.theme.GlassSoft
@@ -158,6 +162,10 @@ internal fun NoteSmall(text: String, modifier: Modifier = Modifier) {
     )
 }
 
+/** اسم مقروء لمجلد SAF من رابطه، مثل: Android/media/.../WhatsApp Business Documents. */
+internal fun folderLabel(treeUri: String): String =
+    android.net.Uri.decode(treeUri.substringAfter("/tree/", treeUri)).substringAfter(':')
+
 // ---------- اللوحات ----------
 
 @Composable
@@ -166,11 +174,16 @@ fun SettingsPanelContent(
     repository: ArchiveRepository,
     scope: CoroutineScope,
     onPickImportFolder: () -> Unit,
+    onPickBusinessDocsFolder: () -> Unit,
 ) {
     val context = LocalContext.current
     val autoImport by prefs.autoImport.collectAsStateWithLifecycle(initialValue = true)
     val importFolderUri by prefs.importFolderUri.collectAsStateWithLifecycle(initialValue = null)
+    val businessDocsUri by prefs.whatsappBusinessDocumentsTreeUri.collectAsStateWithLifecycle(initialValue = null)
     val documentTypes by repository.observeDocumentTypes().collectAsStateWithLifecycle(initialValue = emptyList())
+    val oneDriveAccount by OneDriveAuth.account.collectAsStateWithLifecycle()
+    val oneDrivePath by prefs.oneDrivePath.collectAsStateWithLifecycle(initialValue = OneDriveProtocol.DEFAULT_PATH)
+    var oneDrivePathDraft by remember { mutableStateOf<String?>(null) }
     var typeName by remember { mutableStateOf("") }
     var typeKeywords by remember { mutableStateOf("") }
     var typeMessage by remember { mutableStateOf<String?>(null) }
@@ -204,32 +217,69 @@ fun SettingsPanelContent(
             style = MaterialTheme.typography.bodySmall,
             color = Color.White.copy(alpha = 0.75f),
         )
+        BtnOutline(
+            if (businessDocsUri != null) "تغيير مجلد مستندات واتساب أعمال" else "اختيار مجلد مستندات واتساب أعمال",
+            onPickBusinessDocsFolder,
+            Modifier.padding(top = 8.dp)
+        )
+        NoteSmall(
+            if (businessDocsUri != null) {
+                "المجلد الحالي: ${folderLabel(businessDocsUri!!)}\nيُفحص هذا المجلد، ويُؤرشف ملف PDF الذي وصل اليوم فقط."
+            } else {
+                "مطلوب لملفات PDF لأن أندرويد يمنع قراءتها دون اختيار المجلد: Android › media › com.whatsapp.w4b › WhatsApp Business › Media › WhatsApp Business Documents."
+            }
+        )
         Spacer(Modifier.height(14.dp))
-        SubHead("مجلد الإدخال")
+        SubHead("ملف اليومية من OneDrive")
         Text(
-            "اختياري. ضع فيه ملف اليوم إن لم يصل عبر واتساب أعمال. ما تاريخه قبل اليوم يُترك في المجلد.",
+            "اربط حساب OneDrive مرة واحدة. يستورد التطبيق منه كل يوم ملف «${ImportRules.DAILY_FILE_NAME}» " +
+                "من مجلد تاريخ اليوم (بصيغة يوم-شهر-سنة) وحده، ويبقيه PDF كما هو. القراءة فقط ولا يُعدَّل شيء في حسابك.",
             style = MaterialTheme.typography.bodySmall,
             color = Color.White.copy(alpha = 0.75f),
         )
+        if (oneDriveAccount == null) {
+            BtnFull(
+                "ربط حساب OneDrive",
+                onClick = {
+                    if (!OneDriveAuth.startSignIn(context)) {
+                        Toast.makeText(context, "لا يوجد متصفح لإكمال تسجيل الدخول", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        } else {
+            NoteSmall("مرتبط بالحساب: $oneDriveAccount", Modifier.padding(top = 8.dp))
+            OutlinedTextField(
+                value = oneDrivePathDraft ?: oneDrivePath,
+                onValueChange = {
+                    oneDrivePathDraft = it
+                    scope.launch { prefs.setOneDrivePath(it) }
+                },
+                label = { Text("مسار الأرشيف في OneDrive") },
+                singleLine = true,
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
+            )
+            NoteSmall("{year} تُستبدل بسنة اليوم تلقائيًا، فيبقى المسار صالحًا في السنة الجديدة (مثال: 2027/الارشيف).")
+            BtnOutline(
+                "فصل الحساب",
+                onClick = { OneDriveAuth.signOut(context) },
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+        Spacer(Modifier.height(10.dp))
+        SubHead("مجلد محلي على الهاتف (بديل)")
         BtnOutline(
             if (importFolderUri != null) "تغيير مجلد الإدخال" else "اختيار مجلد الإدخال",
             onPickImportFolder,
             Modifier.padding(top = 8.dp)
         )
         if (importFolderUri != null) {
-            NoteSmall("يُفحص هذا المجلد يوميًا، ويُؤرشف ملف اليوم فقط. الملف الناقص يُترك حتى يكتمل.")
+            NoteSmall("المجلد الحالي: ${folderLabel(importFolderUri!!)}\nيُفحص كل يوم: يُجرَّب مجلد يوم العمل (6ص ← 6ص) ثم تاريخ التقويم. إن لم يظهر المجلد أو الملف بعد، يُعاد الفحص لاحقًا.")
         } else {
             NoteSmall("بلا مجلد يبقى الفحص على واتساب أعمال فقط.")
         }
-        Spacer(Modifier.height(14.dp))
-        BtnFull("فحص الآن", onClick = {
-            WorkScheduler.runOnce(context)
-            android.widget.Toast.makeText(
-                context,
-                "بدأ فحص واتساب أعمال",
-                android.widget.Toast.LENGTH_SHORT
-            ).show()
-        })
+        NoteSmall("الفحص اليدوي من زر «فحص الآن يدويًا» في الشاشة الرئيسية.")
 
         SubHead("نوع مستند جديد")
         Text(
@@ -311,7 +361,7 @@ fun BackupPanelContent(
             scope.launch {
                 prefs.setBackupEnabled(on)
                 if (on) {
-                    BackupScheduler.schedule(context, frequency)
+                    BackupScheduler.schedule(context)
                     BackupScheduler.runOnce(context)
                 } else {
                     BackupScheduler.cancel(context)
@@ -323,13 +373,17 @@ fun BackupPanelContent(
             SubHead("التكرار")
             Row(Modifier.fillMaxWidth()) {
                 SegChip("يومي", frequency == "daily", Modifier.weight(1f)) {
-                    scope.launch { prefs.setBackupFrequency("daily") }
-                    BackupScheduler.schedule(context, "daily")
+                    scope.launch {
+                        prefs.setBackupFrequency("daily")
+                        BackupScheduler.schedule(context)
+                    }
                 }
                 Spacer(Modifier.width(8.dp))
                 SegChip("أسبوعي", frequency == "weekly", Modifier.weight(1f)) {
-                    scope.launch { prefs.setBackupFrequency("weekly") }
-                    BackupScheduler.schedule(context, "weekly")
+                    scope.launch {
+                        prefs.setBackupFrequency("weekly")
+                        BackupScheduler.schedule(context)
+                    }
                 }
             }
         }
@@ -343,6 +397,14 @@ fun BackupPanelContent(
             if (lastBackupAt > 0L) "آخر نسخة احتياطية: ${com.alarsheef.archive.util.FileUtils.formatDate(lastBackupAt)}"
             else "لم تُنفَّذ أي نسخة احتياطية بعد."
         )
+        if (enabled) {
+            val now = System.currentTimeMillis()
+            val due = BackupScheduler.dueAt(lastBackupAt, now, frequency == "weekly")
+            NoteSmall(
+                if (due > now) "النسخة القادمة: ${com.alarsheef.archive.util.FileUtils.formatDate(due)} الساعة 11:30 ليلًا"
+                else "النسخة مستحقة الآن، وستُنفَّذ عند أول فرصة."
+            )
+        }
     }
 }
 

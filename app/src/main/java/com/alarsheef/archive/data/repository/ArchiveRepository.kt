@@ -17,7 +17,9 @@ import com.alarsheef.archive.data.AppDatabase
 import com.alarsheef.archive.data.dao.DayGroupDao
 import com.alarsheef.archive.data.dao.SubFolderDao
 import com.alarsheef.archive.data.dao.YearSummary
+import androidx.room.withTransaction
 import com.alarsheef.archive.data.entities.ArchivedImage
+import com.alarsheef.archive.porter.ArchiveReadings
 import com.alarsheef.archive.data.entities.ContentVerified
 import com.alarsheef.archive.data.entities.CustomLabel
 import com.alarsheef.archive.data.entities.DayGroup
@@ -30,6 +32,7 @@ import com.alarsheef.archive.scanner.ImportRules
 import com.alarsheef.archive.util.ArchiveNaming
 import com.alarsheef.archive.util.DocumentName
 import com.alarsheef.archive.util.FileUtils
+import com.alarsheef.archive.util.ImageCompressor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -65,6 +68,10 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
     private val documentTypeDao = db.documentTypeDao()
     private val processedSourceDao = db.processedSourceDao()
     private val rootDir get() = this.context.filesDir
+
+    private companion object {
+        val SHA256 = Regex("[0-9a-f]{64}")
+    }
 
     // ---------- قراءة ----------
 
@@ -279,6 +286,14 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
         images.map { it.id }.chunked(400).forEach { imageDao.deleteByIds(it) }
     }
 
+    /** يحذف ما أرشفَه مجلد الإدخال قبل اليوم: السجل والملف. المصادر الأخرى تبقى. */
+    suspend fun removeInboxCapturedBefore(startOfTodayMillis: Long): Int = withContext(Dispatchers.IO) {
+        val stale = imageDao.inboxCapturedBefore(startOfTodayMillis)
+        if (stale.isEmpty()) return@withContext 0
+        deleteImages(stale)
+        stale.size
+    }
+
     // ---------- مشاركة ----------
 
     fun getShareUri(image: ArchivedImage): Uri =
@@ -348,6 +363,7 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
         ocrText: String? = null,
     ): ImportResult = withContext(Dispatchers.IO) {
         var destination: File? = null
+        var compressed: ImageCompressor.Result? = null
         try {
             if (!sourceFile.exists() || sourceFile.length() == 0L) return@withContext ImportResult.Failed
 
@@ -374,12 +390,13 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
             val dateMillis = originalDate?.takeIf { it > 0 }
                 ?: sourceFile.lastModified().takeIf { it > 0 }
                 ?: System.currentTimeMillis()
-            val cal = java.util.Calendar.getInstance().apply { timeInMillis = dateMillis }
-            val year = cal.get(java.util.Calendar.YEAR)
-            val month = cal.get(java.util.Calendar.MONTH) + 1
-            val day = cal.get(java.util.Calendar.DAY_OF_MONTH)
+            val (year, month, day) = FileUtils.dayParts(dateMillis)
             val targetDir = FileUtils.dayFolder(rootDir, year, month, day)
-            val ext = sourceFile.extension.ifBlank { "jpg" }
+            // الضغط بعد حساب البصمة على الأصل. null = تُحفظ الصورة كما هي.
+            // PDF يُحفظ كما هو بلا أي معالجة صورة
+            compressed = if (sourceFile.extension.equals("pdf", ignoreCase = true)) null
+            else ImageCompressor.compress(context, sourceFile)
+            val ext = compressed?.extension ?: sourceFile.extension.ifBlank { "jpg" }
             val chosenName = preferredBaseName
                 ?.let { com.alarsheef.archive.util.ArchiveNaming.sanitize(it) }
                 ?.takeIf { it.isNotBlank() }
@@ -390,7 +407,7 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
             val destFile = File(targetDir, destName)
             destination = destFile
 
-            sourceFile.copyTo(destFile, overwrite = true)
+            (compressed?.file ?: sourceFile).copyTo(destFile, overwrite = true)
             val capturedAt = dateMillis
             if (deleteSourceAfterImport) sourceFile.delete()
 
@@ -424,6 +441,8 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
             // على القرص بلا سجل — نحذفه حتى لا يتراكم كملف يتيم.
             destination?.let { dest -> runCatching { if (dest.exists()) dest.delete() } }
             ImportResult.Failed
+        } finally {
+            compressed?.let { runCatching { it.file.delete() } }
         }
     }
 
@@ -519,12 +538,21 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
         originalName: String? = null,
         originalPath: String? = null,
         nameLocked: Boolean = false,
+        /** بصمة الأصل قبل الضغط كما في النسخة؛ بصمة الملف المضغوط وحدها لا تكشف التكرار. */
+        contentHash: String? = null,
+        /** قراءات الملف المحفوظة، بمعرّف الصورة الجديد. */
+        readings: (Long) -> ArchiveReadings? = { null },
     ): ImportResult = withContext(Dispatchers.IO) {
         try {
             if (!sourceFile.exists() || sourceFile.length() == 0L) return@withContext ImportResult.Failed
 
-            val hash = FileUtils.sha256Of(sourceFile)
-            if (imageDao.findByContentHash(hash) != null) return@withContext ImportResult.Duplicate(-1)
+            val fileHash = FileUtils.sha256Of(sourceFile)
+            val hash = contentHash?.lowercase()?.takeIf { SHA256.matches(it) } ?: fileHash
+            val existing = imageDao.findByContentHash(hash) ?: imageDao.findByContentHash(fileHash)
+            if (existing != null) {
+                readings(existing.id)?.let { fillMissingReadings(existing, it) }
+                return@withContext ImportResult.Duplicate(-1)
+            }
 
             val targetDir = FileUtils.dayFolder(rootDir, year, month, day)
             val ext = sourceFile.extension.ifBlank { "jpg" }
@@ -535,25 +563,46 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
 
             sourceFile.copyTo(destination, overwrite = true)
 
-            imageDao.insert(
-                ArchivedImage(
-                    fileName = destName,
-                    storedPath = destination.absolutePath,
-                    contentHash = hash,
-                    sourceApp = sourceApp,
-                    receivedCount = 1,
-                    year = year, month = month, day = day,
-                    importedAt = System.currentTimeMillis(),
-                    capturedAt = capturedAt.takeIf { it > 0 } ?: System.currentTimeMillis(),
-                    originalPath = originalPath?.takeIf { it.isNotBlank() },
-                    contentVerified = contentVerified,
-                    originalName = originalName?.takeIf { it.isNotBlank() },
-                    nameLocked = nameLocked
-                )
+            val image = ArchivedImage(
+                fileName = destName,
+                storedPath = destination.absolutePath,
+                contentHash = hash,
+                sourceApp = sourceApp,
+                receivedCount = 1,
+                year = year, month = month, day = day,
+                importedAt = System.currentTimeMillis(),
+                capturedAt = capturedAt.takeIf { it > 0 } ?: System.currentTimeMillis(),
+                originalPath = originalPath?.takeIf { it.isNotBlank() },
+                contentVerified = contentVerified,
+                originalName = originalName?.takeIf { it.isNotBlank() },
+                nameLocked = nameLocked
             )
+            // معًا في معاملة واحدة: التحليل الخلفي لا يرى الصورة بلا قراءاتها فيعيد طلبها من Gemini
+            db.withTransaction {
+                val id = imageDao.insert(image)
+                readings(id)?.let { fillMissingReadings(image.copy(id = id), it) }
+            }
             ImportResult.Added
         } catch (e: Exception) {
             ImportResult.Failed
+        }
+    }
+
+    /** قراءات ملف للنسخ الاحتياطي. */
+    suspend fun readingsOf(image: ArchivedImage): ArchiveReadings = ArchiveReadings(
+        ocr = aiDao.ocrOnce(image.id),
+        cloud = aiDao.cloudMetaOnce(image.id),
+        labels = aiDao.labelRowsOnce(image.id),
+        analyzedAt = image.aiAnalyzedAt,
+    )
+
+    /** يكمل الناقص فقط: قراءة موجودة على الجهاز أحدث من النسخة ولا تُستبدل. */
+    private suspend fun fillMissingReadings(image: ArchivedImage, readings: ArchiveReadings) {
+        db.withTransaction {
+            readings.ocr?.let { if (aiDao.textForImage(image.id).isNullOrBlank()) aiDao.upsertOcr(it) }
+            readings.cloud?.let { if (aiDao.cloudMetaOnce(image.id) == null) aiDao.upsertCloudMeta(it) }
+            if (readings.labels.isNotEmpty() && aiDao.labelRowsOnce(image.id).isEmpty()) aiDao.insertLabels(readings.labels)
+            readings.analyzedAt?.let { if (image.aiAnalyzedAt == null) imageDao.markAiAnalyzed(image.id, it) }
         }
     }
 
@@ -666,7 +715,11 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
 
     suspend fun smartNameCandidates(sinceMillis: Long, limit: Int): List<ArchivedImage> =
         imageDao.getSmartNameCandidates(sinceMillis, limit)
-            .filter { com.alarsheef.archive.util.ArchiveNaming.isAutoName(it.fileName) }
+            .filter { com.alarsheef.archive.util.ArchiveNaming.isAutoName(it.fileName) ||
+                com.alarsheef.archive.util.ArchiveNaming.isSmartName(it.fileName) }
+
+    suspend fun smartNamedFromLocalText(): List<ArchivedImage> =
+        imageDao.smartNamedFromLocalText().filter { com.alarsheef.archive.util.ArchiveNaming.isSmartName(it.fileName) }
 
     suspend fun saveOcrText(imageId: Long, text: String) =
         aiDao.upsertOcr(com.alarsheef.archive.data.entities.OcrText(imageId, text, System.currentTimeMillis()))
@@ -676,6 +729,8 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
         val now = System.currentTimeMillis()
         aiDao.insertLabels(labels.map { com.alarsheef.archive.data.entities.ImageLabel(imageId = imageId, label = it.label, confidence = it.confidence, createdAt = now) })
     }
+
+    suspend fun unlockedWithText(): List<ArchivedImage> = imageDao.unlockedWithText()
 
     fun observeCloudMeta(imageId: Long) = aiDao.observeCloudMeta(imageId)
 
@@ -695,9 +750,17 @@ class ArchiveRepository(context: Context, database: AppDatabase? = null) {
             currency = invoice?.currency,
             details = invoice?.details,
             model = model,
-            analyzedAt = System.currentTimeMillis()
+            analyzedAt = System.currentTimeMillis(),
+            // «» = سُئل ولا رقم واضح، فلا يدخل في استخراج المراجع المتأخر (NULL فقط للصفوف القديمة)
+            reference = invoice?.reference ?: ""
         )
     )
+
+    suspend fun imagesMissingReference(limit: Int) = aiDao.imagesMissingReference(limit)
+
+    fun observeMissingReferenceCount() = aiDao.observeMissingReferenceCount()
+
+    suspend fun setReference(imageId: Long, reference: String) = aiDao.setReference(imageId, reference)
 
     suspend fun upsertFaceGroup(groupKey: String, name: String?) =
         aiDao.insertFaceGroup(com.alarsheef.archive.data.entities.FaceGroup(groupKey, name))
